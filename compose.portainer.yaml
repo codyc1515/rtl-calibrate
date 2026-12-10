@@ -36,6 +36,9 @@ services:
       - "c 189:* rw"
     cap_drop:
       - ALL
+    # /data may belong to the image default UID 10001 or an older deployment.
+    cap_add:
+      - DAC_OVERRIDE
     security_opt:
       - "no-new-privileges:true"
     read_only: true
