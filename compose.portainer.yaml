@@ -34,8 +34,6 @@ services:
       - calibration-history:/data
     device_cgroup_rules:
       - "c 189:* rw"
-    cap_drop:
-      - ALL
     security_opt:
       - "no-new-privileges:true"
     read_only: true

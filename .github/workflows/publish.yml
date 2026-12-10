@@ -86,6 +86,8 @@ jobs:
           bytes=$(docker image inspect rtl-calibrate:check --format '{{.Size}}')
           echo "### ${{ matrix.arch }} production image" >> "$GITHUB_STEP_SUMMARY"
           echo "Uncompressed image size: $bytes bytes" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify root can reopen persisted non-root history
+        run: python3 tests/check_portainer_storage.py rtl-calibrate:check
       - name: Log in to GHCR
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: docker/login-action@v3
