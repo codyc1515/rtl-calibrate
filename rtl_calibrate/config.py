@@ -36,12 +36,11 @@ class Config:
 
     @classmethod
     def from_env(cls):
-        defaults = cls()
         values = {}
         for name in cls.__dataclass_fields__:
             raw = os.getenv(name.upper())
             if raw is not None:
-                values[name] = type(getattr(defaults, name))(raw)
+                values[name] = cls.__dataclass_fields__[name].type(raw)
         result = cls(**values)
         for name in cls.__dataclass_fields__:
             value = getattr(result, name)

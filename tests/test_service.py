@@ -171,3 +171,10 @@ class AcquisitionTests(unittest.TestCase):
             self.run_with(backend,c,stop=stop)
             for ppm in (10,150):
                 self.assertEqual({f for f,p in backend.calls if p==ppm},set(frequencies))
+
+    # AcquisitionTests also exercises environment values used for tuning search cost.
+    def test_fractional_acquisition_configuration(self):
+        with patch.dict('os.environ',{'QUICK_SCAN_PPM':'2.5','WARMUP_SECONDS':'0.5'}):
+            c=Config.from_env()
+            self.assertEqual(c.quick_scan_ppm,2.5)
+            self.assertEqual(c.warmup_seconds,.5)
