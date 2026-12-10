@@ -1,0 +1,15 @@
+# Send only image inputs to the builder; exclude local history and secrets.
+**
+!Dockerfile
+!pyproject.toml
+!LICENSE
+!README.md
+!native/
+!native/**
+!rtl_calibrate/
+!rtl_calibrate/**
+!tests/
+!tests/**
+**/__pycache__
+**/*.pyc
+**/.DS_Store
