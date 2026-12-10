@@ -18,7 +18,7 @@ class Storage:
     def __init__(self, path):
         self.path = Path(path)
         self.path.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.path / 'history.sqlite3', check_same_thread=False)
+        self.db = sqlite3.connect(self.path / 'history.sqlite3', check_same_thread=False, timeout=30)
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.executescript('''
         CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, serial TEXT, timestamp REAL, status TEXT, json TEXT);

@@ -65,10 +65,11 @@ class Backend:
                         child.kill()
                         child.communicate()
 
-    def scan(self, serial, frequency, applied_ppm=0, warmup=0, timeout=None):
+    def scan(self, serial, frequency, applied_ppm=0, warmup=0, timeout=None, search_ppm=None):
         env = dict(os.environ, RTL_SERIAL=serial, RTL_APPLIED_PPM=str(applied_ppm),
                    RTL_WARMUP_SECONDS=str(warmup), OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
-        cmd = [self.config.cellsearch, '-s', str(frequency), '-p', str(self.config.max_error_ppm)]
+        uncertainty = self.config.max_error_ppm if search_ppm is None else search_ppm
+        cmd = [self.config.cellsearch, '-s', str(frequency), '-p', str(uncertainty)]
         try:
             result = self.run(cmd, env=env, timeout=timeout or self.config.scan_timeout_seconds)
         except (subprocess.TimeoutExpired, OSError) as e:
@@ -88,7 +89,7 @@ class Backend:
                 for k in ('offset_hz','pss_power_db','detection_margin_db'):
                     if not math.isfinite(r[k]):
                         raise ValueError(f'nonfinite {k}')
-                r.update(timestamp=time.time(), applied_ppm=applied_ppm)
+                r.update(timestamp=time.time(), applied_ppm=applied_ppm, search_ppm=uncertainty)
                 rows.append(r)
             except (KeyError, TypeError, ValueError) as e:
                 raise RadioError(f'Invalid backend measurement: {e}') from e

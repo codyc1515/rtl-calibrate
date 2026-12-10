@@ -52,3 +52,10 @@ class BackendContractTests(unittest.TestCase):
         import sys
         with self.assertRaises(subprocess.TimeoutExpired):
             self.backend.run([sys.executable,'-c','import time; time.sleep(30)'],env=None,timeout=.03)
+
+    def test_search_range_is_independent_of_error_acceptance_limit(self):
+        with patch.object(self.backend,'run',return_value=self.output(self.row())) as run:
+            self.backend.scan('123',780000000,search_ppm=10)
+            cmd=run.call_args.args[0]
+            self.assertEqual(cmd[cmd.index('-p')+1],'10')
+            self.assertEqual(self.backend.config.max_error_ppm,150)

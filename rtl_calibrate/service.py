@@ -6,14 +6,15 @@ import time
 import uuid
 
 from .backend import RadioError
-from .math import estimate, oscillator_ppm
+from .math import estimate, oscillator_ppm, round_ppm
 
 log = logging.getLogger(__name__)
 
 class Calibrator:
-    def __init__(self, config, backend, storage, stop, heartbeat=lambda: None):
+    def __init__(self, config, backend, storage, stop, heartbeat=lambda: None, hints=None):
         self.c, self.backend, self.storage, self.stop = config, backend, storage, stop
         self.heartbeat = heartbeat
+        self.hints = hints
 
     def calibrate(self, device):
         c = self.c
@@ -26,19 +27,43 @@ class Calibrator:
         result = None
         status, reason = 'timeout', 'Stability or reference diversity threshold not reached'
         frequencies = c.frequencies()
-        known = []
+        known = {}
+        cells = set()
+        allowed = set(frequencies)
+        # Prioritize common raster subsets, retaining every 100 kHz point.
+        if c.scan_ranges:
+            ordered = frequencies
+        else:
+            groups, group = [], []
+            for f in frequencies:
+                if group and f != group[-1] + 100000:
+                    groups.append(group)
+                    group = []
+                group.append(f)
+            if group:
+                groups.append(group)
+            def priority(f):
+                return 0 if f % 1000000 == 0 else (1 if f % 500000 == 0 else 2)
+            ordered = [f for rank in range(3) for group in groups for f in group
+                       if priority(f) == rank]
+        quick_ppm = min(c.quick_scan_ppm, c.max_error_ppm)
+        scan_ppm = quick_ppm
+        pending = iter(ordered)
+        hinted = set()
+        prior_hints = [r['frequency_hz'] for r in (previous or {}).get('measurements', [])
+                       if r.get('accepted') and r['frequency_hz'] in allowed]
         warmed = False
         stable_rounds = 0
         scan_index = 0
         last_progress = started
 
-        def capture(f, correction=0, phase='measurement', warmup=0):
+        def capture(f, correction=0, phase='measurement', warmup=0, search_ppm=None):
             self.heartbeat()
             remaining = deadline-time.monotonic()
             if remaining <= 0 or self.stop.is_set():
                 return []
             samples = self.backend.scan(serial,f,correction,warmup,
-                         timeout=min(remaining,c.scan_timeout_seconds+warmup))
+                         timeout=min(remaining,c.scan_timeout_seconds+warmup), search_ppm=search_ppm)
             for r in samples:
                 r['elapsed_s'] = time.monotonic()-started
                 r['phase'] = phase
@@ -50,33 +75,79 @@ class Calibrator:
                 self.storage.measurement(run_id,serial,r)
             return samples
 
+        def remember(samples):
+            for r in samples:
+                if r['accepted']:
+                    f = r['frequency_hz']
+                    if f not in known:
+                        log.info('%s: confirmed LTE carrier %.4f MHz PCI=%d margin=%.1f dB error=%+.4f ppm',
+                                 serial, f/1e6, r['pci'], r['detection_margin_db'], r['ppm'])
+                    known[f] = r['ppm']
+                    cells.add((f, r['pci']))
+                    if self.hints is not None:
+                        self.hints.add(f)
+
+        def hint_frequencies():
+            shared = self.hints.get() if self.hints is not None else []
+            return list(dict.fromkeys(f for f in prior_hints + shared
+                                      if f in allowed and f not in hinted and f not in known))
+
         try:
             log.info('Warming %s for %.0fs with active USB sampling',serial,c.warmup_seconds)
-            # Backend opens/tunes/streams for warmup before doing any measurement.
-            first = capture(frequencies[0],phase='warmup',warmup=c.warmup_seconds)
+            initial_hints = hint_frequencies()
+            first_frequency = initial_hints[0] if initial_hints else ordered[0]
+            first = capture(first_frequency, phase='warmup', warmup=c.warmup_seconds,
+                            search_ppm=quick_ppm)
             warmed = True
-            for r in first:
-                if r['accepted']:
-                    known.append(r['frequency_hz'])
+            scan_index = 1
+            remember(first)
+            # Do not repeat an unsuccessful first probe immediately after warmup.
+            pending = iter(f for f in ordered if f != first_frequency)
+            if initial_hints:
+                hinted.add(first_frequency)
+                if not known and quick_ppm < c.max_error_ppm:
+                    remember(capture(first_frequency, search_ppm=c.max_error_ppm))
             while time.monotonic()<deadline and not self.stop.is_set():
-                # Alternate discovery and revisits. New carriers remain discoverable
-                # while known cells accumulate observations across elapsed time.
-                discovery = scan_index < len(frequencies)
-                todo = ([frequencies[scan_index]] if discovery else []) + list(dict.fromkeys(known))
-                if discovery:
-                    scan_index += 1
-                if not todo:
-                    scan_index = 0
-                    continue
-                for f in dict.fromkeys(todo):
-                    batch = capture(f)
+                enough = (len(known)>=c.min_carriers and len(cells)>=c.min_cells
+                          and (result is None or (result['cells']>=c.min_cells
+                                                  and result['carriers']>=c.min_carriers)))
+                todo = list(known)
+                hints = hint_frequencies()
+                if not enough:
+                    if hints:
+                        discovery = hints[0]
+                        hinted.add(discovery)
+                    else:
+                        discovery = next(pending, None)
+                        if discovery is None:
+                            scan_ppm = c.max_error_ppm if scan_ppm < c.max_error_ppm else quick_ppm
+                            pending = iter(ordered)
+                            scan_index = 0
+                            log.info('%s: starting discovery pass with +/-%.1f ppm acquisition range',
+                                     serial,scan_ppm)
+                            discovery = next(pending)
+                        scan_index += 1
+                    if discovery not in todo:
+                        todo.append(discovery)
+                for f in todo:
+                    if f in known:
+                        # Use only this receiver's own correction to reduce the
+                        # number of residual-frequency hypotheses on revisits.
+                        batch = capture(f, correction=round_ppm(known[f]), search_ppm=quick_ppm)
+                        if not any(r['accepted'] for r in batch):
+                            batch += capture(f, search_ppm=c.max_error_ppm)
+                    else:
+                        batch = capture(f, search_ppm=scan_ppm)
+                        if f in hints and not any(r['accepted'] for r in batch) and scan_ppm < c.max_error_ppm:
+                            batch += capture(f, search_ppm=c.max_error_ppm)
                     rows.extend(batch)
-                    if any(r['accepted'] for r in batch) and f not in known:
-                        known.append(f)
+                    remember(batch)
                 result = estimate(rows,c)
                 if time.monotonic()-last_progress >= 30:
-                    log.info('%s: searched %d/%d raster points; %d known carriers, %d observations; candidate=%s',
-                             serial,scan_index,len(frequencies),len(known),len(rows),result)
+                    elapsed = time.monotonic()-started
+                    log.info('%s: acquisition +/-%.1f ppm; searched %d/%d raster points this pass; '
+                             '%d known carriers, %d observations, %.0fs elapsed; candidate=%s',
+                             serial,scan_ppm,scan_index,len(frequencies),len(known),len(rows),elapsed,result)
                     last_progress=time.monotonic()
                 stable_rounds = stable_rounds+1 if result and result['stable'] else 0
                 if stable_rounds >= 3:
@@ -88,7 +159,8 @@ class Calibrator:
                                            ('verify_after',result['integer_ppm'],after)]:
                         for _ in range(3):
                             for f in dict.fromkeys(k[0] for k in keys):
-                                for r in capture(f,p,phase):
+                                for r in capture(f,p,phase,search_ppm=(quick_ppm if p else
+                                    min(c.max_error_ppm,abs(result['ppm'])+quick_ppm))):
                                     if r['accepted'] and (f,r['pci']) in keys:
                                         output.setdefault((f,r['pci']),[]).append(r['offset_hz']/f*1e6)
                     for key in keys & before.keys() & after.keys():

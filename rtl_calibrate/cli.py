@@ -12,7 +12,7 @@ import time
 
 from .backend import Backend, RadioError
 from .config import Config
-from .service import Calibrator
+from .scheduler import DeviceScheduler
 from .storage import Storage
 
 log = logging.getLogger(__name__)
@@ -62,25 +62,31 @@ def main(argv=None):
                 stop.wait(5)
         thread = threading.Thread(target=pulse,daemon=True)
         thread.start()
-        due = {}
+        scheduler = DeviceScheduler(c, backend, stop)
+        once_devices = backend.devices() if args.command=='once' else None
+        remaining = {d['serial'] for d in once_devices} if once_devices is not None else None
+        log.info('Calibrating up to %d receivers concurrently', c.max_parallel_devices)
         exit_code = 0
+        cached_devices = []
+        next_discovery = 0
         try:
             while not stop.is_set():
-                devices = backend.devices()
-                present = {d['serial'] for d in devices}
-                # Removal invalidates schedule so a reconnect always warms/recalibrates.
-                due = {k:v for k,v in due.items() if k in present}
-                if not devices:
-                    log.warning('No unambiguous selected receivers available; waiting for USB reconnect')
-                    if args.command=='once':
-                        return 2
-                for device in devices:
-                    if stop.is_set():
-                        break
-                    serial = device['serial']
-                    if time.monotonic()<due.get(serial,0):
-                        continue
-                    report = Calibrator(c,backend,storage,stop).calibrate(device)
+                if once_devices is None:
+                    if time.monotonic() >= next_discovery:
+                        cached_devices = backend.devices()
+                        next_discovery = time.monotonic() + c.poll_seconds
+                        if not cached_devices:
+                            log.warning('No unambiguous selected receivers available; waiting for USB reconnect')
+                    devices = cached_devices
+                else:
+                    devices = [d for d in once_devices if d['serial'] in remaining]
+                if remaining is not None and not once_devices:
+                    log.warning('No unambiguous selected receivers available')
+                    return 2
+                scheduler.submit(devices)
+                for report in scheduler.collect():
+                    serial = report['device']['serial']
+                    device = report['device']
                     print(json.dumps(report,allow_nan=False),flush=True)
                     e = report['estimate']
                     log.info('%s (%s): %s; correction=%s ppm, integer=%s, uncertainty=%s ppm, drift=%s ppm/min; %s',
@@ -91,12 +97,14 @@ def main(argv=None):
                         log.info('  cell PCI=%d %.4f MHz offset=%+.3f Hz error=%+.6f ppm margin=%.2f dB accepted=%s',
                             r['pci'],r['frequency_hz']/1e6,r['offset_hz'],r['ppm'],r['detection_margin_db'],r['accepted'])
                     exit_code = max(exit_code,0 if report['status']=='verified' else 1)
-                    due[serial] = time.monotonic()+(c.interval_seconds if report['status']=='verified' else c.poll_seconds)
-                if args.command=='once':
+                    if remaining is not None:
+                        remaining.discard(serial)
+                if remaining is not None and not remaining and not scheduler.active:
                     return exit_code
-                stop.wait(c.poll_seconds)
+                stop.wait(min(1, c.poll_seconds))
         finally:
             stop.set()
+            scheduler.close()
             thread.join(timeout=6)
             health.unlink(missing_ok=True)
             storage.db.close()
