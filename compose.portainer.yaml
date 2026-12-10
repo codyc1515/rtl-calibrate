@@ -9,7 +9,7 @@ services:
     command: ["daemon"]
     environment:
       DATA_DIR: /data
-      BANDS: "28,8,3,1"
+      BANDS: "28,8"
       SCAN_RANGES: ""
       SERIALS: ""
       MAX_FREQUENCY_HZ: "1766000000"
@@ -25,6 +25,8 @@ services:
       MAX_DRIFT_PPM_MIN: "0.1"
       MIN_MARGIN_DB: "3"
       MAX_ERROR_PPM: "150"
+      QUICK_SCAN_PPM: "10"
+      MAX_PARALLEL_DEVICES: "2"
       MIN_SAMPLES: "5"
       MIN_CELLS: "2"
       MIN_CARRIERS: "2"

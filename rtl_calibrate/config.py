@@ -26,6 +26,8 @@ class Config:
     max_drift_ppm_min: float = 0.1
     min_margin_db: float = 3
     max_error_ppm: float = 150
+    quick_scan_ppm: float = 10
+    max_parallel_devices: int = 2
     min_samples: int = 5
     min_cells: int = 2
     min_carriers: int = 2
@@ -34,19 +36,18 @@ class Config:
 
     @classmethod
     def from_env(cls):
-        defaults = cls()
         values = {}
         for name in cls.__dataclass_fields__:
             raw = os.getenv(name.upper())
             if raw is not None:
-                values[name] = type(getattr(defaults, name))(raw)
+                values[name] = cls.__dataclass_fields__[name].type(raw)
         result = cls(**values)
         for name in cls.__dataclass_fields__:
             value = getattr(result, name)
             if isinstance(value, (int, float)):
                 if not math.isfinite(value) or value < 0:
                     raise ValueError(f'{name} must be finite and nonnegative')
-        for name in ('timeout_seconds','scan_timeout_seconds','poll_seconds','min_samples','min_cells','min_carriers','max_frequency_hz','outlier_floor_ppm'):
+        for name in ('timeout_seconds','scan_timeout_seconds','poll_seconds','min_samples','min_cells','min_carriers','max_frequency_hz','outlier_floor_ppm','quick_scan_ppm','max_parallel_devices'):
             if getattr(result, name) <= 0:
                 raise ValueError(f'{name} must be positive')
         if result.min_samples < 2 or result.target_ppm < result.reference_floor_ppm:

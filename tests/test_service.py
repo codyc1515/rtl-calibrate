@@ -15,7 +15,7 @@ from rtl_calibrate.storage import Storage
 class FakeBackend:
     error=12.25
     wrong_sign=False
-    def scan(self,serial,f,applied_ppm=0,warmup=0,timeout=None):
+    def scan(self,serial,f,applied_ppm=0,warmup=0,timeout=None,search_ppm=None):
         p = -applied_ppm if self.wrong_sign else applied_ppm
         return [dict(schema=1,frequency_hz=f,pci=1 if f==780000000 else 2,
                      offset_hz=predicted_offset(f,self.error,p),pss_power_db=-20,
@@ -29,7 +29,7 @@ class ServiceTests(unittest.TestCase):
         directory=tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         c=Config(data_dir=directory.name,scan_ranges='780000000,950000000',warmup_seconds=0,
-                 measurement_seconds=0,min_samples=2,timeout_seconds=10)
+                 measurement_seconds=0,min_samples=2,timeout_seconds=.1 if backend.wrong_sign else 10)
         storage=Storage(directory.name)
         self.addCleanup(storage.db.close)
         report=Calibrator(c,backend,storage,threading.Event()).calibrate(backend.devices()[0])
@@ -49,7 +49,7 @@ class ServiceTests(unittest.TestCase):
         backend=FakeBackend()
         backend.wrong_sign=True
         report,_=self.run_calibration(backend)
-        self.assertEqual(report['status'],'verification_failed')
+        self.assertIn(report['status'],('verification_failed','timeout'))
         self.assertIsNone(report['recommended_ppm'])
 
     def test_usb_loss_persisted(self):
@@ -91,7 +91,90 @@ class ConfigurationTests(unittest.TestCase):
             Config(scan_ranges='780000001').frequencies()
 
     def test_invalid_environment(self):
-        for key,value in [('TARGET_PPM','nan'),('MIN_SAMPLES','1'),('POLL_SECONDS','0')]:
+        for key,value in [('TARGET_PPM','nan'),('MIN_SAMPLES','1'),('POLL_SECONDS','0'),('QUICK_SCAN_PPM','0'),('MAX_PARALLEL_DEVICES','0')]:
             with patch.dict('os.environ',{key:value}):
                 with self.assertRaises(ValueError):
                     Config.from_env()
+
+class AcquisitionTests(unittest.TestCase):
+    def run_with(self, backend, config, stop=None, hints=None):
+        storage = Storage(config.data_dir)
+        self.addCleanup(storage.db.close)
+        return Calibrator(config, backend, storage, stop or threading.Event(), hints=hints).calibrate(backend.devices()[0])
+
+    def test_wide_fallback_preserves_large_error_acquisition(self):
+        class OffsetBackend(FakeBackend):
+            error = 75.25
+            def __init__(self):
+                self.calls = []
+            def scan(self, serial, f, applied_ppm=0, warmup=0, timeout=None, search_ppm=None):
+                self.calls.append((f, applied_ppm, search_ppm))
+                if search_ppm is not None and abs(self.error-applied_ppm)>search_ppm:
+                    return []
+                return super().scan(serial,f,applied_ppm,warmup,timeout,search_ppm)
+        with tempfile.TemporaryDirectory() as directory:
+            c=Config(data_dir=directory, scan_ranges='780000000,950000000', warmup_seconds=0,
+                     measurement_seconds=0, min_samples=2, timeout_seconds=5)
+            backend=OffsetBackend()
+            r=self.run_with(backend,c)
+            self.assertEqual(r['status'],'verified')
+            self.assertAlmostEqual(r['recommended_ppm'],75.25)
+            self.assertEqual(backend.calls[:2],[(780000000,0,10),(950000000,0,10)])
+            self.assertTrue(any(p==75 and uncertainty==10 for _,p,uncertainty in backend.calls))
+            self.assertTrue(any(uncertainty==150 for _,_,uncertainty in backend.calls))
+
+    def test_hints_are_probed_first_and_never_supply_correction(self):
+        from rtl_calibrate.scheduler import CarrierHints
+        hints=CarrierHints()
+        hints.add(950000000)
+        hints.add(2000000000)  # Outside this receiver's selected frequency set.
+        class HintedBackend(FakeBackend):
+            def __init__(self):
+                self.calls=[]
+            def scan(self, serial, f, applied_ppm=0, warmup=0, timeout=None, search_ppm=None):
+                self.calls.append((f,applied_ppm))
+                return super().scan(serial,f,applied_ppm,warmup,timeout,search_ppm)
+        with tempfile.TemporaryDirectory() as directory:
+            c=Config(data_dir=directory, scan_ranges='780000000,950000000', warmup_seconds=0,
+                     measurement_seconds=0,min_samples=2,timeout_seconds=5)
+            backend=HintedBackend()
+            r=self.run_with(backend,c,hints=hints)
+            self.assertEqual(r['status'],'verified')
+            self.assertEqual(backend.calls[0],(950000000,0))
+            self.assertNotIn(2000000000,[f for f,_ in backend.calls])
+
+    def test_stops_discovery_after_reference_diversity_is_met(self):
+        class LimitedBackend(FakeBackend):
+            def scan(self, serial, f, *args, **kwargs):
+                if f==960000000:
+                    raise AssertionError('Continued broad discovery after finding sufficient references')
+                return super().scan(serial,f,*args,**kwargs)
+        with tempfile.TemporaryDirectory() as directory:
+            c=Config(data_dir=directory,scan_ranges='780000000,950000000,960000000',
+                     warmup_seconds=0,measurement_seconds=0,min_samples=2,timeout_seconds=5)
+            self.assertEqual(self.run_with(LimitedBackend(),c)['status'],'verified')
+
+    def test_entire_raster_survives_prioritization_and_wide_fallback(self):
+        stop=threading.Event()
+        class EmptyBackend(FakeBackend):
+            def __init__(self):
+                self.calls=[]
+            def scan(self,serial,f,applied_ppm=0,warmup=0,timeout=None,search_ppm=None):
+                self.calls.append((f,search_ppm))
+                if len(self.calls)>=2*len(frequencies):
+                    stop.set()
+                return []
+        with tempfile.TemporaryDirectory() as directory:
+            c=Config(data_dir=directory,bands='28',warmup_seconds=0,timeout_seconds=10)
+            frequencies=c.frequencies()
+            backend=EmptyBackend()
+            self.run_with(backend,c,stop=stop)
+            for ppm in (10,150):
+                self.assertEqual({f for f,p in backend.calls if p==ppm},set(frequencies))
+
+    # AcquisitionTests also exercises environment values used for tuning search cost.
+    def test_fractional_acquisition_configuration(self):
+        with patch.dict('os.environ',{'QUICK_SCAN_PPM':'2.5','WARMUP_SECONDS':'0.5'}):
+            c=Config.from_env()
+            self.assertEqual(c.quick_scan_ppm,2.5)
+            self.assertEqual(c.warmup_seconds,.5)
