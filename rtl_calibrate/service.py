@@ -7,6 +7,7 @@ import uuid
 
 from .backend import RadioError
 from .math import estimate, oscillator_ppm, round_ppm
+from .spectrum import contiguous_ranges, rank_candidates
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +57,7 @@ class Calibrator:
         stable_rounds = 0
         scan_index = 0
         last_progress = started
+        survey_report = dict(status='skipped', reason='disabled, narrow ranges, or confirmed frequency hints available')
 
         def capture(f, correction=0, phase='measurement', warmup=0, search_ppm=None):
             self.heartbeat()
@@ -107,6 +109,28 @@ class Calibrator:
                 hinted.add(first_frequency)
                 if not known and quick_ppm < c.max_error_ppm:
                     remember(capture(first_frequency, search_ppm=c.max_error_ppm))
+            # Power only orders hypotheses. Every accepted RF measurement still
+            # goes through the LTE decoder, and all remaining raster points stay.
+            wide_ranges = any(high-low>=1000000 for low,high in contiguous_ranges(frequencies))
+            if c.survey_enabled and wide_ranges and not initial_hints and not self.stop.is_set():
+                survey_started=time.monotonic()
+                log.info('%s: surveying spectrum before LTE acquisition',serial)
+                try:
+                    budget=min(c.survey_timeout_seconds, max(0,deadline-time.monotonic()))
+                    if budget<=0:
+                        raise RadioError('No time budget remains for spectrum survey')
+                    bins=self.backend.survey(serial,frequencies,timeout=budget)
+                    candidates,regions=rank_candidates(bins,frequencies,c.survey_margin_db,c.survey_max_candidates)
+                    ordered=list(dict.fromkeys(candidates+ordered))
+                    pending=iter(f for f in ordered if f!=first_frequency)
+                    survey_report=dict(status='completed', duration_seconds=time.monotonic()-survey_started,
+                                       bins=bins, regions=regions, candidates_hz=candidates,
+                                       method='rtl_power relative broadband occupancy; acquisition hints only')
+                    log.info('%s: spectrum survey ranked %d candidate centers in %d occupied regions; '
+                             'LTE synchronization confirmation follows',serial,len(candidates),len(regions))
+                except RadioError as e:
+                    survey_report=dict(status='failed', reason=str(e), duration_seconds=time.monotonic()-survey_started)
+                    log.warning('%s: %s; continuing LTE raster search',serial,e)
             while time.monotonic()<deadline and not self.stop.is_set():
                 enough = (len(known)>=c.min_carriers and len(cells)>=c.min_cells
                           and (result is None or (result['cells']>=c.min_cells
@@ -200,7 +224,7 @@ class Calibrator:
             timestamp_utc=datetime.fromtimestamp(now,timezone.utc).isoformat(),
             duration_seconds=time.monotonic()-started,warmup_completed=warmed,
             status=status,reason=reason,method='LTE PSS/SSS + CRC-valid PBCH/MIB',
-            estimate=result,verification=verification,measurements=rows,
+            estimate=result,verification=verification,measurements=rows,spectrum_survey=survey_report,
             recommended_ppm=result['ppm'] if result and status=='verified' else None,
             integer_ppm=result['integer_ppm'] if result and status=='verified' else None,
             confidence='conditional RF agreement' if status=='verified' else 'insufficient',

@@ -72,6 +72,8 @@ jobs:
           help_result = subprocess.run(["/usr/local/bin/CellSearch", "-h"], capture_output=True, text=True, timeout=10)
           assert help_result.returncode in (0, 255), help_result.stderr
           assert "help screen" in help_result.stdout, help_result.stdout
+          survey_help = subprocess.run(["/usr/bin/rtl_power", "-h"], capture_output=True, text=True, timeout=10)
+          assert "rtl_power" in survey_help.stdout + survey_help.stderr
           assert Path("/usr/local/bin/CellSearch").is_file()
           assert not Path("/app/tests").exists()
           assert not Path("/usr/local/share/rtl-calibrate/lte-source/test").exists()

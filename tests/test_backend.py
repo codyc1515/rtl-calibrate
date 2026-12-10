@@ -59,3 +59,33 @@ class BackendContractTests(unittest.TestCase):
             cmd=run.call_args.args[0]
             self.assertEqual(cmd[cmd.index('-p')+1],'10')
             self.assertEqual(self.backend.config.max_error_ppm,150)
+
+    def test_survey_uses_serial_single_shot_and_verifies_identity(self):
+        import time
+        row='2026-12-10, 00:00:00, 780000000, 781400000, 100000, 100, '+', '.join(['-50']*14)
+        result=subprocess.CompletedProcess([],0,row,'Found 2 device(s):\n  0:  Realtek, SDR, SN: 1090\n  1:  Realtek, SDR, SN: other\nUsing device 0: Generic RTL2832U OEM\n')
+        with patch.object(self.backend,'_survey_selector',return_value='1090'):
+            with patch.object(self.backend,'run',return_value=result) as run:
+                bins=self.backend.survey('1090',list(range(780000000,781400001,100000)),30)
+                self.assertTrue(bins)
+                cmd=run.call_args.args[0]
+                self.assertEqual(cmd[cmd.index('-d')+1],'1090')
+                self.assertIn('-1',cmd)
+                self.assertNotIn('-T',cmd)
+
+    def test_survey_discards_wrong_receiver_output(self):
+        row='2026-12-10, 00:00:00, 780000000, 781400000, 100000, 100, '+', '.join(['-50']*14)
+        result=subprocess.CompletedProcess([],0,row,'  0:  Realtek, SDR, SN: other\nUsing device 0: Generic SDR\n')
+        with patch.object(self.backend,'_survey_selector',return_value='1090'):
+            with patch.object(self.backend,'run',return_value=result):
+                with self.assertRaisesRegex(RadioError,'identity'):
+                    self.backend.survey('1090',list(range(780000000,781400001,100000)),30)
+
+    def test_ambiguous_numeric_serial_cannot_select_another_receiver(self):
+        from unittest.mock import Mock
+        self.backend.lib=Mock()
+        self.backend.lib.rtlsdr_get_device_count.return_value=2
+        self.backend.lib.rtlsdr_get_index_by_serial.return_value=0
+        with patch.object(self.backend,'devices',return_value=[dict(serial='00000001')]):
+            with self.assertRaisesRegex(RadioError,'aliases'):
+                self.backend._survey_selector('00000001')

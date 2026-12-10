@@ -5,8 +5,11 @@ import json
 import logging
 import math
 import os
+import re
 import subprocess
 import time
+
+from .spectrum import contiguous_ranges, parse_power_csv
 
 log = logging.getLogger(__name__)
 
@@ -21,6 +24,8 @@ class Backend:
             raise RadioError('librtlsdr not found')
         self.lib = C.CDLL(path)
         self.lib.rtlsdr_get_device_count.restype = C.c_uint32
+        self.lib.rtlsdr_get_index_by_serial.argtypes = [C.c_char_p]
+        self.lib.rtlsdr_get_index_by_serial.restype = C.c_int
         self.lib.rtlsdr_get_device_usb_strings.argtypes = [C.c_uint32, C.c_void_p, C.c_void_p, C.c_void_p]
 
     def devices(self):
@@ -64,6 +69,51 @@ class Backend:
                     except subprocess.TimeoutExpired:
                         child.kill()
                         child.communicate()
+
+    def _survey_selector(self, serial):
+        # rtl_power interprets small numeric strings as indices BEFORE serials.
+        # Skip this optional survey if that would select a different receiver.
+        if serial not in {d['serial'] for d in self.devices()}:
+            raise RadioError('Survey receiver is absent or has an ambiguous serial')
+        expected = self.lib.rtlsdr_get_index_by_serial(serial.encode())
+        if expected < 0:
+            raise RadioError('Survey receiver disappeared')
+        if re.fullmatch(r'[+-]?(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)',serial):
+            unsigned=serial.lstrip('+-')
+            base=16 if unsigned.lower().startswith('0x') else (8 if unsigned.startswith('0') else 10)
+            numeric=int(serial,base)
+            if 0<=numeric<self.lib.rtlsdr_get_device_count() and numeric!=expected:
+                raise RadioError('Numeric serial aliases another rtl_power device index; retaining LTE raster fallback')
+        return serial
+
+    def survey(self, serial, frequencies, timeout):
+        selector = self._survey_selector(serial)
+        deadline = time.monotonic()+timeout
+        bins = []
+        for low,high in contiguous_ranges(frequencies):
+            if high-low<1000000:
+                continue
+            remaining=deadline-time.monotonic()
+            if remaining<=0:
+                raise RadioError('Spectrum survey timed out')
+            cmd=[self.config.rtl_power,'-d',selector,'-f',f'{low}:{high+100000}:100000',
+                 '-i',str(self.config.survey_seconds),'-1','-c','20%']
+            if self.config.survey_gain!='auto':
+                cmd+=['-g',self.config.survey_gain]
+            cmd+=['-']
+            try:
+                result=self.run(cmd,env=dict(os.environ,LC_ALL='C'),timeout=remaining)
+                if result.returncode:
+                    raise RadioError(f'rtl_power exited {result.returncode}: {result.stderr[-500:]}')
+                selected=re.search(r'^Using device (\d+):',result.stderr,re.M)
+                identities=re.findall(r'^\s*(\d+):.*?SN: (.*?)\s*$',result.stderr,re.M)
+                matches=[i for i,s in identities if s==serial]
+                if selected is None or len(matches)!=1 or selected.group(1)!=matches[0]:
+                    raise RadioError('Could not verify spectrum survey receiver identity')
+                bins.extend(parse_power_csv(result.stdout))
+            except (OSError,subprocess.TimeoutExpired,ValueError) as e:
+                raise RadioError(f'Spectrum survey failed: {e}') from e
+        return bins
 
     def scan(self, serial, frequency, applied_ppm=0, warmup=0, timeout=None, search_ppm=None):
         env = dict(os.environ, RTL_SERIAL=serial, RTL_APPLIED_PPM=str(applied_ppm),

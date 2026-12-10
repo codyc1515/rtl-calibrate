@@ -21,6 +21,8 @@ class FakeBackend:
                      offset_hz=predicted_offset(f,self.error,p),pss_power_db=-20,
                      detection_margin_db=10,mib_crc_ok=True,timestamp=time.time(),
                      applied_ppm=applied_ppm)]
+    def survey(self,serial,frequencies,timeout):
+        return []
     def devices(self):
         return [dict(vendor='test',model='simulated',serial='123')]
 
@@ -178,3 +180,64 @@ class AcquisitionTests(unittest.TestCase):
             c=Config.from_env()
             self.assertEqual(c.quick_scan_ppm,2.5)
             self.assertEqual(c.warmup_seconds,.5)
+
+class SpectrumAcquisitionTests(unittest.TestCase):
+    def test_power_candidates_are_decoded_first_but_never_accepted_as_measurements(self):
+        from rtl_calibrate.spectrum import parse_power_csv
+        class SurveyBackend(FakeBackend):
+            def __init__(self):
+                self.calls=[]
+            def survey(self,serial,frequencies,timeout):
+                powers=[-80]*20+[-40]*90+[-80]*30
+                csv="2026-12-10, 00:00:00, 760000000, 774000000, 100000, 100, "+", ".join(map(str,powers))
+                return parse_power_csv(csv)
+            def scan(self,serial,f,applied_ppm=0,warmup=0,timeout=None,search_ppm=None):
+                self.calls.append(f)
+                # Strong surveyed energy is deliberately NOT a decodable LTE cell.
+                return []
+        stop=threading.Event()
+        with tempfile.TemporaryDirectory() as directory:
+            c=Config(data_dir=directory,scan_ranges='760000000:774000000',
+                     warmup_seconds=0,timeout_seconds=1)
+            backend=SurveyBackend()
+            original=backend.scan
+            def bounded(*a,**kw):
+                result=original(*a,**kw)
+                if len(backend.calls)>5:
+                    stop.set()
+                return result
+            backend.scan=bounded
+            storage=Storage(directory)
+            try:
+                report=Calibrator(c,backend,storage,stop).calibrate(backend.devices()[0])
+                candidates=report['spectrum_survey']['candidates_hz']
+                self.assertEqual(candidates[0],766500000)
+                self.assertEqual(backend.calls[1],candidates[0])
+                self.assertIsNone(report['recommended_ppm'])
+                self.assertEqual(report['measurements'],[])
+            finally:
+                storage.db.close()
+
+    def test_survey_failure_keeps_full_raster_fallback(self):
+        stop=threading.Event()
+        class FailedSurvey(FakeBackend):
+            def __init__(self):
+                self.calls=[]
+            def survey(self,*a,**kw):
+                raise RadioError('survey unavailable')
+            def scan(self,serial,f,applied_ppm=0,warmup=0,timeout=None,search_ppm=None):
+                self.calls.append(f)
+                if len(self.calls)>15:
+                    stop.set()
+                return []
+        with tempfile.TemporaryDirectory() as directory:
+            c=Config(data_dir=directory,scan_ranges='780000000:781400000',warmup_seconds=0)
+            backend=FailedSurvey()
+            storage=Storage(directory)
+            try:
+                report=Calibrator(c,backend,storage,stop).calibrate(backend.devices()[0])
+                self.assertEqual(report['spectrum_survey']['status'],'failed')
+                self.assertEqual(set(backend.calls),set(c.frequencies()))
+                self.assertIsNone(report['recommended_ppm'])
+            finally:
+                storage.db.close()

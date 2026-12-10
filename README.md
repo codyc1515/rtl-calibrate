@@ -126,6 +126,13 @@ For local builds, copy `.env.example` to `.env`; for Portainer, edit the inline 
 | `MIN_MARGIN_DB` | 3 | Minimum PSS correlation margin above the scanner detection threshold. |
 | `MAX_ERROR_PPM` | 150 | Full acquisition fallback range and absolute oscillator error acceptance limit. |
 | `QUICK_SCAN_PPM` | 10 | Initial acquisition and corrected-residual search range, clipped to `MAX_ERROR_PPM`. |
+| `SURVEY_ENABLED` | 1 | Enable spectrum-assisted acquisition; set 0 to disable. |
+| `SURVEY_SECONDS` | 2 | rtl_power integration interval per contiguous range; a full sweep may take longer. |
+| `SURVEY_TIMEOUT_SECONDS` | 30 | Total hard time limit for all survey ranges on one receiver. |
+| `SURVEY_MARGIN_DB` | 6 | Broadband power margin above the estimated noise floor. |
+| `SURVEY_MAX_CANDIDATES` | 64 | Maximum candidate centers promoted ahead of the full raster. |
+| `SURVEY_GAIN` | 20 | Requested survey tuner gain in dB; `auto` permits automatic gain. |
+| `RTL_POWER` | /usr/bin/rtl_power | Spectrum-survey executable included in the image. |
 | `MAX_PARALLEL_DEVICES` | 2 | Maximum concurrent receiver calibrations. Set 1 for sequential operation. |
 | `MIN_SAMPLES` | 5 | Minimum repeated observations per inlier cell, at least 2. |
 | `MIN_CELLS` | 2 | Minimum distinct frequency/PCI identities. |
@@ -138,6 +145,12 @@ For local builds, copy `.env.example` to `.env`; for Portainer, edit the inline 
 Example targeted acquisition after discovery: `SCAN_RANGES=778000000,943400000`. These are examples, not asserted operator channels. For an unlisted FDD band, configure its downlink endpoints explicitly. Presets follow [3GPP TS 36.101 tables 5.7.3-1](https://www.etsi.org/deliver/etsi_ts/136100_136199/136101/17.14.00_60/ts_136101v171400p.pdf), using the 100 kHz EARFCN raster; they do not contain tower locations or operator assignments.
 
 Standard R820T/R820T2-class receivers generally cannot reach Band 3 at 1800 MHz, Band 1 at 2100 MHz, or Band 7 at 2600 MHz. They are therefore clipped by default. A higher numerical ceiling cannot add hardware capability. Consult your receiver's supported tuning range. The backend is the original FDD scanner; TDD-only bands such as 40 are **not supported** by this implementation. No 2G fallback is used. Broad raster searches can still be slow on a Pi. Acquisition first searches a narrow oscillator range (`QUICK_SCAN_PPM`, default 10), then falls back to `MAX_ERROR_PPM` (default 150) after a full pass if more references are needed. Preset bands prioritize whole-MHz and half-MHz centers across the selected bands before remaining 100 kHz points; every point remains in the search, and explicit `SCAN_RANGES` preserves its supplied order. The overall timeout can expire before the broad pass finishes; set `QUICK_SCAN_PPM=150` to start directly with the full range for a known high-error receiver.
+
+Before broad LTE acquisition, the service runs a short, single-shot `rtl_power` spectrum survey for each receiver over contiguous selected ranges. It ranks broadband regions above the estimated noise floor, ignores narrow spikes, and proposes centers using the occupied widths of standard LTE resource-block allocations. Candidate centers and nearby 100 kHz raster points are tried first. These are acquisition hints: the survey cannot identify LTE, determine oscillator PPM, or establish a frequency reference. Every accepted cell must still pass PSS/SSS and CRC-valid MIB decoding.
+
+The survey uses fixed `SURVEY_GAIN` (20 dB by default, rounded by rtl_power to an available gain) so automatic gain changes do not dominate cross-hop power comparisons. Its powers are relative, not calibrated dBm/RSRP/SINR. One loud region cannot consume the entire candidate budget. Adjacent carriers, full-band occupancy, fading and overload can confuse ranking, so no original raster points are discarded. Missing tools, malformed output, timeouts or unverifiable receiver identity produce a warning and preserve LTE raster acquisition. rtl_power's small numeric device-index aliases are checked to avoid selecting another receiver; an ambiguous serial disables only the optional survey.
+
+Surveys run after warmup, within the calibration time budget, and are skipped for narrow explicit ranges or when confirmed frequency hints are already available. JSON reports retain bins, occupied regions and ranked candidates under `spectrum_survey`; survey powers never enter the PPM estimator. Both receiver workers can survey their own antennas concurrently.
 
 Confirmed carrier frequencies are shared as acquisition hints between workers and remembered from the same receiver's last verified report. Each receiver must independently decode the hinted cell; PPM values are never copied between receivers. Known carriers are revisited with that receiver's own measured integer correction and a narrow residual search, with an uncorrected full-range retry if acquisition is lost. Discovery pauses once the required carrier/cell diversity is available, so stability measurements do not wait for unrelated raster points. Verification still obtains fresh matched-cell uncorrected and corrected RF observations. Progress logs distinguish the active acquisition range, per-pass raster progress, confirmed carriers and elapsed time.
 

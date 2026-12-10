@@ -31,7 +31,7 @@ RUN cp -a /src /source/lte-source \
 
 FROM ${DEBIAN_IMAGE} AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 libitpp8v5 libfftw3-double3 librtlsdr0 libboost-thread1.74.0 \
+    python3 rtl-sdr libitpp8v5 libfftw3-double3 librtlsdr0 libboost-thread1.74.0 \
     libboost-system1.74.0 liblapack3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --no-create-home calibrate && mkdir /data && chown calibrate:calibrate /data
