@@ -14,7 +14,7 @@ def replace(path, old, new, expected=1):
 # C++11 complex accessors return values; construct the coefficient explicitly.
 replace('include/dsp.h', '    coeff.real()=cos(k*t);\n    coeff.imag()=sin(k*t);',
         '    coeff=std::complex<double>(cos(k*t),sin(k*t));', expected=2)
-replace('src/CellSearch.cpp', '#include <stdlib.h>', '#include <stdlib.h>\n#include <algorithm>\n#include <cstdint>')
+replace('src/CellSearch.cpp', '#include <stdlib.h>', '#include <stdlib.h>\n#include <algorithm>\n#include <cstdint>\n#include <cmath>')
 replace('include/common.h.in', 'typedef char int8;', 'typedef signed char int8;')
 replace('src/CellSearch.cpp', '  double fs_programmed;', '  double fs_programmed=1920000;')
 replace('src/CellSearch.cpp', '    double fc_programmed;', '    double fc_programmed=fc_requested;')
@@ -55,6 +55,41 @@ replace('src/CellSearch.cpp', '      ++iterator;\n', '''      cout << "RTL_CAL_C
            << ",\\"mib_crc_ok\\":true}" << endl;
       ++iterator;
 ''')
+# Optional persistent protocol: reuse USB, tuner AGC and FFT state between probes.
+replace('src/CellSearch.cpp', '  // Generate a list of center frequencies that should be searched and also',
+'''  const bool server=getenv("RTL_CAL_SERVER") && string(getenv("RTL_CAL_SERVER"))=="1";
+  if (server) cout << "RTL_CAL_READY 1" << endl;
+  do {
+    if (server) {
+      string command;
+      if (!getline(cin,command)) break;
+      istringstream request(command);
+      double frequency, uncertainty;
+      int applied;
+      string extra;
+      if (!(request >> frequency >> applied >> uncertainty) || (request >> extra)
+          || !std::isfinite(frequency) || frequency<1e6 || frequency>4294967295.0
+          || frequency/100e3!=floor(frequency/100e3)
+          || !std::isfinite(uncertainty) || uncertainty<0 || uncertainty>1000
+          || applied < -1000 || applied > 1000) {
+        cerr << "Invalid calibration request" << endl; ABORT(-1);
+      }
+      freq_start=frequency;
+      freq_end=frequency;
+      ppm=uncertainty;
+      if (!use_recorded_data && rtlsdr_get_freq_correction(dev)!=applied) {
+        if (rtlsdr_set_freq_correction(dev,applied)<0) {
+          cerr << "Failed to change librtlsdr correction" << endl; ABORT(-1);
+        }
+      }
+    }
+  // Generate a list of center frequencies that should be searched and also''')
+replace('src/CellSearch.cpp', '  // Successful exit.\n  return 0;', '''    if (server) cout << "RTL_CAL_DONE 1" << endl;
+  } while (server);
+  if (dev) rtlsdr_close(dev);
+  // Successful exit.
+  return 0;''')
+
 # Build only the headless binary with a modern, multiarch-aware CMake definition.
 (root / 'CMakeLists.txt').write_text('''cmake_minimum_required(VERSION 3.16)
 project(CellSearch LANGUAGES CXX)

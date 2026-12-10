@@ -271,3 +271,84 @@ class HighErrorSpectrumTests(unittest.TestCase):
                 self.assertEqual(backend.calls[1:3],[(768000000,10),(768000000,150)])
             finally:
                 storage.db.close()
+
+class RecoveryTests(unittest.TestCase):
+    def test_resume_unfinished_receiver_uses_own_recent_frequency_and_error(self):
+        class Resumed(FakeBackend):
+            error=38.08
+            def __init__(self):
+                self.calls=[]
+            def scan(self,serial,f,applied_ppm=0,warmup=0,timeout=None,search_ppm=None):
+                self.calls.append((f,applied_ppm))
+                return super().scan(serial,f,applied_ppm,warmup,timeout,search_ppm)
+        with tempfile.TemporaryDirectory() as directory:
+            storage=Storage(directory)
+            try:
+                storage.measurement('unfinished','123',dict(timestamp=time.time(),frequency_hz=950000000,
+                    ppm=38.08,phase='measurement',accepted=True))
+                storage.measurement('other','different-serial',dict(timestamp=time.time(),frequency_hz=780000000,
+                    ppm=-80,phase='measurement',accepted=True))
+                c=Config(data_dir=directory,scan_ranges='780000000,950000000',warmup_seconds=0,
+                         measurement_seconds=0,min_samples=2,timeout_seconds=5)
+                backend=Resumed()
+                report=Calibrator(c,backend,storage,threading.Event()).calibrate(backend.devices()[0])
+                self.assertEqual(backend.calls[0],(950000000,38))
+                self.assertEqual(report['status'],'verified')
+                self.assertAlmostEqual(report['recommended_ppm'],38.08)
+            finally:
+                storage.db.close()
+
+    def test_lost_reference_resumes_discovery_and_finds_replacement(self):
+        class Lost(FakeBackend):
+            def __init__(self):
+                self.count={}
+                self.seen_replacement=False
+            def scan(self,serial,f,applied_ppm=0,warmup=0,timeout=None,search_ppm=None):
+                self.count[f]=self.count.get(f,0)+1
+                if f==950000000 and self.count[f]>1:
+                    return []
+                if f==960000000:
+                    self.seen_replacement=True
+                return super().scan(serial,f,applied_ppm,warmup,timeout,search_ppm)
+        with tempfile.TemporaryDirectory() as directory:
+            storage=Storage(directory)
+            try:
+                c=Config(data_dir=directory,scan_ranges='780000000,950000000,960000000',warmup_seconds=0,
+                         measurement_seconds=0,min_samples=2,timeout_seconds=5,max_reference_misses=1,
+                         reference_max_age_seconds=.01)
+                backend=Lost()
+                # Expire the vanished cell while preserving newly decoded observations.
+                events=[]
+                report=Calibrator(c,backend,storage,threading.Event(),progress=events.append).calibrate(backend.devices()[0])
+                self.assertTrue(backend.seen_replacement)
+                self.assertEqual(report['status'],'verified')
+            finally:
+                storage.db.close()
+
+    def test_verification_checks_absolute_estimate_consistency(self):
+        class Changed(FakeBackend):
+            error=1.05
+            verifying=False
+            def scan(self,serial,f,applied_ppm=0,warmup=0,timeout=None,search_ppm=None):
+                rows=super().scan(serial,f,applied_ppm,warmup,timeout,search_ppm)
+                if self.verifying and applied_ppm:
+                    # This still decreases residual from 1.05 to 0.9 PPM and
+                    # passes the old absolute-residual bound, but disagrees with
+                    # the estimated oscillator by 0.85 PPM.
+                    rows[0]['offset_hz']=predicted_offset(f,1.9,applied_ppm)
+                return rows
+        with tempfile.TemporaryDirectory() as directory:
+            storage=Storage(directory)
+            try:
+                backend=Changed()
+                def progress(state):
+                    if state['stage']=='verification':
+                        backend.verifying=True
+                c=Config(data_dir=directory,scan_ranges='780000000,950000000',warmup_seconds=0,
+                         measurement_seconds=0,min_samples=2,timeout_seconds=5)
+                report=Calibrator(c,backend,storage,threading.Event(),progress=progress).calibrate(backend.devices()[0])
+                self.assertEqual(report['status'],'verification_failed')
+                self.assertIsNone(report['recommended_ppm'])
+                self.assertFalse(all(r['consistent_with_estimate'] for r in report['verification']))
+            finally:
+                storage.db.close()

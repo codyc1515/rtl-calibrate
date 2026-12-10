@@ -69,3 +69,22 @@ class StatisticsTests(unittest.TestCase):
         r=estimate([observation(10,0)],Config())
         self.assertFalse(r['stable'])
         self.assertEqual(r['uncertainty_ppm'],float('inf'))
+
+class RecentStatisticsTests(unittest.TestCase):
+    def test_early_thermal_drift_ages_out_of_stability_window(self):
+        c=Config(measurement_seconds=60,stability_window_seconds=100)
+        rows=[observation(30+t*.1,t,f,p) for f,p in [(780000000,1),(950000000,2)] for t in (0,20,40)]
+        rows += [observation(38,t,f,p) for f,p in [(780000000,1),(950000000,2)] for t in (200,220,240,260,280)]
+        result=estimate(rows,c,now=280)
+        self.assertTrue(result['stable'])
+        self.assertAlmostEqual(result['ppm'],38)
+
+    def test_stale_cell_cannot_supply_reference_diversity(self):
+        c=Config(measurement_seconds=0,min_samples=2,reference_max_age_seconds=30)
+        rows=[observation(10,t,780000000,1) for t in (0,10)]
+        rows += [observation(10,t,950000000,2) for t in (50,60)]
+        r=estimate(rows,c,now=60)
+        self.assertFalse(r['stable'])
+        self.assertEqual(r['cells'],1)
+        self.assertIn('carriers 1/2',r['blocked_by'])
+        self.assertIsNone(estimate(rows,c,now=200))

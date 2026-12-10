@@ -6,6 +6,7 @@ import logging
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import sys
 import threading
 import time
@@ -13,13 +14,15 @@ import time
 from .backend import Backend, RadioError
 from .config import Config
 from .scheduler import DeviceScheduler
-from .storage import Storage
+from .storage import Storage, clean
 
 log = logging.getLogger(__name__)
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Receive-only LTE RTL-SDR calibration')
-    parser.add_argument('command',choices=['once','daemon','devices','health','config'],nargs='?',default='daemon')
+    parser.add_argument('command',choices=['once','daemon','devices','health','config','status','results'],nargs='?',default='daemon')
+    parser.add_argument('--version',action='version',version='rtl-calibrate '+os.getenv('APP_REVISION','source'))
+    parser.add_argument('--full',action='store_true',help='include full saved reports with results')
     args = parser.parse_args(argv)
     logging.basicConfig(level=os.getenv('LOG_LEVEL','INFO'),format='%(asctime)s %(levelname)s %(message)s',stream=sys.stderr)
     try:
@@ -35,6 +38,24 @@ def main(argv=None):
                 return 0 if time.time()-state['timestamp']<30 else 1
             except (OSError,ValueError,KeyError):
                 return 1
+        if args.command=='status':
+            state=json.loads((Path(c.data_dir)/'status.json').read_text())
+            state['stale']=time.time()-state['timestamp']>30
+            print(json.dumps(state,indent=2,allow_nan=False))
+            return 0 if not state['stale'] else 1
+        if args.command=='results':
+            reader=Storage(c.data_dir)
+            try:
+                reports=reader.latest_reports()
+                if not args.full:
+                    reports=[dict(device=r['device'],status=r['status'],timestamp_utc=r.get('timestamp_utc'),
+                        recommended_ppm=r.get('recommended_ppm'),integer_ppm=r.get('integer_ppm'),
+                        candidate=r.get('estimate'),reason=r.get('reason'),
+                        report_file=str(Path(c.data_dir)/(r['id']+'.json'))) for r in reports]
+                print(json.dumps(reports,indent=2,allow_nan=False))
+            finally:
+                reader.db.close()
+            return 0
         backend = Backend(c)
         if args.command=='devices':
             print(json.dumps(backend.devices(),indent=2))
@@ -49,6 +70,8 @@ def main(argv=None):
         try:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
+            lock.close()
+            storage.db.close()
             raise RadioError('Another calibration service owns this history directory') from None
         stop = threading.Event()
         for sig in (signal.SIGTERM,signal.SIGINT):
@@ -65,7 +88,8 @@ def main(argv=None):
         scheduler = DeviceScheduler(c, backend, stop)
         once_devices = backend.devices() if args.command=='once' else None
         remaining = {d['serial'] for d in once_devices} if once_devices is not None else None
-        log.info('Calibrating up to %d receivers concurrently', c.max_parallel_devices)
+        log.info('rtl-calibrate revision %s; persistent scanner=%s; up to %d receivers concurrently',
+                 os.getenv('APP_REVISION','source'),bool(c.persistent_backend),c.max_parallel_devices)
         exit_code = 0
         cached_devices = []
         next_discovery = 0
@@ -99,6 +123,11 @@ def main(argv=None):
                     exit_code = max(exit_code,0 if report['status']=='verified' else 1)
                     if remaining is not None:
                         remaining.discard(serial)
+                status_path=Path(c.data_dir)/'status.json'
+                temp_status=status_path.with_suffix('.tmp')
+                temp_status.write_text(json.dumps(clean(dict(timestamp=time.time(),pid=os.getpid(),
+                    build_revision=os.getenv('APP_REVISION','source'),devices=scheduler.snapshot())),allow_nan=False))
+                temp_status.replace(status_path)
                 if remaining is not None and not remaining and not scheduler.active:
                     return exit_code
                 stop.wait(min(1, c.poll_seconds))
@@ -110,7 +139,7 @@ def main(argv=None):
             storage.db.close()
             lock.close()
         return exit_code
-    except (ValueError,RadioError,OSError) as e:
+    except (ValueError,RadioError,OSError,sqlite3.Error) as e:
         log.error('%s',e)
         return 2
 

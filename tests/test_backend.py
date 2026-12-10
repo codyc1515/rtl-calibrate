@@ -9,7 +9,10 @@ from rtl_calibrate.config import Config
 class BackendContractTests(unittest.TestCase):
     def setUp(self):
         self.backend=Backend.__new__(Backend)
-        self.backend.config=Config()
+        self.backend.config=Config(persistent_backend=0)
+        import threading
+        self.backend._sessions={}
+        self.backend._session_lock=threading.Lock()
 
     def output(self,row):
         return subprocess.CompletedProcess([],0,'noise\nRTL_CAL_CELL '+json.dumps(row)+'\n','')
@@ -89,3 +92,17 @@ class BackendContractTests(unittest.TestCase):
         with patch.object(self.backend,'devices',return_value=[dict(serial='00000001')]):
             with self.assertRaisesRegex(RadioError,'aliases'):
                 self.backend._survey_selector('00000001')
+
+    def test_persistent_scan_reuses_session_and_survey_releases_it(self):
+        from unittest.mock import Mock
+        self.backend.config.persistent_backend=1
+        session=Mock()
+        session.request.return_value='RTL_CAL_CELL '+json.dumps(self.row())
+        with patch('rtl_calibrate.backend.ScannerSession',return_value=session) as factory:
+            self.backend.scan('1090',780000000,search_ppm=10)
+            self.backend.scan('1090',780000000,38,search_ppm=10)
+            self.assertEqual(factory.call_count,1)
+            self.assertEqual(session.request.call_count,2)
+            self.backend.close_device('1090')
+            session.close.assert_called_once()
+            self.assertNotIn('1090',self.backend._sessions)

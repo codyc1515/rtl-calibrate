@@ -35,6 +35,11 @@ class Config:
     survey_gain: str = '20'
     rtl_power: str = '/usr/bin/rtl_power'
     max_parallel_devices: int = 2
+    persistent_backend: int = 1
+    stability_window_seconds: float = 180
+    reference_max_age_seconds: float = 45
+    max_reference_misses: int = 3
+    hint_max_age_seconds: float = 86400
     min_samples: int = 5
     min_cells: int = 2
     min_carriers: int = 2
@@ -59,6 +64,14 @@ class Config:
                 raise ValueError(f'{name} must be positive')
         if result.min_samples < 2 or result.target_ppm < result.reference_floor_ppm:
             raise ValueError('Need >=2 samples and target >= reference uncertainty floor')
+        if result.max_error_ppm>1000:
+            raise ValueError('max_error_ppm must be <=1000 for the native scanner')
+        if result.stability_window_seconds < result.measurement_seconds:
+            raise ValueError('stability_window_seconds must cover measurement_seconds')
+        if result.reference_max_age_seconds <= 0 or result.max_reference_misses < 1 or result.hint_max_age_seconds <= 0:
+            raise ValueError('reference age, miss limit and hint age must be positive')
+        if result.persistent_backend not in (0,1):
+            raise ValueError('persistent_backend must be 0 or 1')
         if result.survey_enabled not in (0,1):
             raise ValueError('survey_enabled must be 0 or 1')
         if result.survey_gain != 'auto' and not math.isfinite(float(result.survey_gain)):
