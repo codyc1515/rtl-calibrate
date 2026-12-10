@@ -36,6 +36,7 @@ class Config:
     rtl_power: str = '/usr/bin/rtl_power'
     max_parallel_devices: int = 2
     persistent_backend: int = 1
+    tune_settle_seconds: float = .05
     stability_window_seconds: float = 180
     reference_max_age_seconds: float = 45
     max_reference_misses: int = 3

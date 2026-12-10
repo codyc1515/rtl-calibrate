@@ -98,6 +98,7 @@ class Calibrator:
                                  serial, f/1e6, r['pci'], r['detection_margin_db'], r['ppm'])
                     known[f] = r['ppm']
                     misses[f] = 0
+                    hinted.add(f)
                     cells.add((f, r['pci']))
                     if self.hints is not None:
                         self.hints.add(f)
@@ -255,7 +256,13 @@ class Calibrator:
         # Mark final statistical outliers in the report (raw observations remain immutable).
         if result:
             for r in rows:
-                if r['accepted'] and abs(r['ppm']-result['ppm'])>result['outlier_cutoff_ppm']:
+                within_window=r['elapsed_s']>=time.monotonic()-started-c.stability_window_seconds
+                r['used_in_final_estimate']=(r['accepted'] and within_window
+                    and [r['frequency_hz'],r['pci']] in result['inlier_keys']
+                    and abs(r['ppm']-result['ppm'])<=result['outlier_cutoff_ppm'])
+                if not within_window:
+                    r['analysis_exclusion']='outside_stability_window'
+                elif r['accepted'] and abs(r['ppm']-result['ppm'])>result['outlier_cutoff_ppm']:
                     r['accepted'],r['rejection_reason'] = False,'statistical_outlier'
         now = time.time()
         report = dict(schema_version=1,id=run_id,device=device,timestamp=now,

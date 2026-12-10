@@ -55,6 +55,12 @@ replace('src/CellSearch.cpp', '      ++iterator;\n', '''      cout << "RTL_CAL_C
            << ",\\"mib_crc_ok\\":true}" << endl;
       ++iterator;
 ''')
+# Give PLL/AGC time to settle after each retune, then discard queued USB data.
+replace('src/capbuf.cpp', '    // Reset the buffer\n', '''    const double settle=getenv("RTL_TUNE_SETTLE_SECONDS") ? atof(getenv("RTL_TUNE_SETTLE_SECONDS")) : 0.05;
+    if (settle>0) usleep((useconds_t)(settle*1e6));
+    // Reset the buffer
+''')
+
 # Optional persistent protocol: reuse USB, tuner AGC and FFT state between probes.
 replace('src/CellSearch.cpp', '  // Generate a list of center frequencies that should be searched and also',
 '''  const bool server=getenv("RTL_CAL_SERVER") && string(getenv("RTL_CAL_SERVER"))=="1";

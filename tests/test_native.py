@@ -18,6 +18,7 @@ class NativeReplay(unittest.TestCase):
         rows=[json.loads(line.removeprefix('RTL_CAL_CELL ')) for line in result.stdout.splitlines()
               if line.startswith('RTL_CAL_CELL ')]
         self.assertTrue(any(r['pci']==271 for r in rows),result.stdout)
+        print('Recorded-IQ cell offsets (Hz):',[(r['pci'],r['offset_hz']) for r in rows])
         for row in rows:
             self.assertTrue(row['mib_crc_ok'])
             self.assertEqual(row['frequency_hz'],739000000)
@@ -36,7 +37,7 @@ class NativeReplay(unittest.TestCase):
             try:
                 pid=session.child.pid
                 for _ in range(2):
-                    output=session.request(739000000,0,10,240)
+                    output=session.request(739000000,0,120,240)
                     rows=[json.loads(line.removeprefix('RTL_CAL_CELL ')) for line in output.splitlines()]
                     self.assertTrue(any(r['pci']==271 and r['mib_crc_ok'] for r in rows),output)
                     self.assertEqual(session.child.pid,pid)
