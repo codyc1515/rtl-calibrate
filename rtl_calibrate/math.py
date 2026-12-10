@@ -102,5 +102,6 @@ def estimate(rows, config, now=None):
                 inlier_keys=[list(k) for k in groups], outlier_cutoff_ppm=cutoff,
                 blocked_by=blocked, observation_span_seconds=min(spans), window_seconds=window,
                 within_cell_spread_ppm=within, between_cell_spread_ppm=between,
+                evaluated_at_elapsed_seconds=latest,
                 inlier_limits=[dict(frequency_hz=k[0],pci=k[1],lower_ppm=local[k][0]-local[k][1],
                                     upper_ppm=local[k][0]+local[k][1]) for k in groups])

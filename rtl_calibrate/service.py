@@ -257,15 +257,23 @@ class Calibrator:
         # Mark final statistical outliers in the report (raw observations remain immutable).
         if result:
             limits={(b['frequency_hz'],b['pci']):b for b in result['inlier_limits']}
+            latest_seen={}
+            for row in rows:
+                if row['accepted']:
+                    key=(row['frequency_hz'],row['pci'])
+                    latest_seen[key]=max(latest_seen.get(key,0),row['elapsed_s'])
             for r in rows:
-                within_window=r['elapsed_s']>=time.monotonic()-started-c.stability_window_seconds
+                within_window=r['elapsed_s']>=result['evaluated_at_elapsed_seconds']-c.stability_window_seconds
                 bound=limits.get((r['frequency_hz'],r['pci']))
                 r['used_in_final_estimate']=(r['accepted'] and within_window and bound is not None
                     and bound['lower_ppm']<=r['ppm']<=bound['upper_ppm'])
                 if not within_window:
                     r['analysis_exclusion']='outside_stability_window'
-                elif r['accepted'] and abs(r['ppm']-result['ppm'])>result['outlier_cutoff_ppm']:
-                    r['accepted'],r['rejection_reason'] = False,'statistical_outlier'
+                elif r['accepted'] and not r['used_in_final_estimate']:
+                    if result['evaluated_at_elapsed_seconds']-latest_seen[(r['frequency_hz'],r['pci'])]>c.reference_max_age_seconds:
+                        r['analysis_exclusion']='stale_reference'
+                    else:
+                        r['accepted'],r['rejection_reason'] = False,'statistical_outlier'
         now = time.time()
         report = dict(schema_version=1,id=run_id,device=device,timestamp=now,
             timestamp_utc=datetime.fromtimestamp(now,timezone.utc).isoformat(),
