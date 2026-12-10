@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=65"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rtl-calibrate"
+version = "0.1.0"
+description = "Headless LTE RF reference calibration for RTL-SDR"
+requires-python = ">=3.11"
+license = {text = "AGPL-3.0-or-later"}
+
+[project.scripts]
+rtl-calibrate = "rtl_calibrate.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["rtl_calibrate*"]

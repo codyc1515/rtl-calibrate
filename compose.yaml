@@ -1,0 +1,32 @@
+services:
+  calibrate:
+    build:
+      context: .
+      target: production
+      args:
+        DEBIAN_IMAGE: ${DEBIAN_IMAGE:-debian:bookworm-slim}
+        LTE_REF: ${LTE_REF:-5fa3df8a5d915c73cacea843021ce0c5b317522f}
+    restart: unless-stopped
+    init: true
+    command: ["daemon"]
+    env_file: .env
+    group_add:
+      - "${SDR_GID:-1001}"
+    volumes:
+      - /dev/bus/usb:/dev/bus/usb
+      - calibration-history:/data
+    device_cgroup_rules:
+      - 'c 189:* rw'
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    stop_grace_period: 40s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  calibration-history:
