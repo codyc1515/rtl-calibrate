@@ -4,13 +4,16 @@ import sys
 
 root = Path(sys.argv[1])
 
-def replace(path, old, new):
+def replace(path, old, new, expected=1):
     p = root / path
     s = p.read_text()
-    if s.count(old) != 1:
+    if s.count(old) != expected:
         raise RuntimeError(f"Upstream source changed: {path}: {old[:70]!r}")
     p.write_text(s.replace(old, new))
 
+# C++11 complex accessors return values; construct the coefficient explicitly.
+replace('include/dsp.h', '    coeff.real()=cos(k*t);\n    coeff.imag()=sin(k*t);',
+        '    coeff=std::complex<double>(cos(k*t),sin(k*t));', expected=2)
 replace('src/CellSearch.cpp', '#include <stdlib.h>', '#include <stdlib.h>\n#include <algorithm>\n#include <cstdint>')
 replace('include/common.h.in', 'typedef char int8;', 'typedef signed char int8;')
 replace('src/CellSearch.cpp', '  double fs_programmed;', '  double fs_programmed=1920000;')
