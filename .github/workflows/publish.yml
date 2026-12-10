@@ -1,0 +1,173 @@
+name: Build and publish container images
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: containers-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Test and build ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set image name
+        id: image
+        shell: bash
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Validate Portainer Compose
+        run: docker compose -f compose.portainer.yaml config --quiet
+      - uses: docker/setup-buildx-action@v3
+      - name: Run Python tests and native LTE IQ replay
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          target: test
+          build-args: BUILD_JOBS=4
+          push: false
+          cache-from: type=gha,scope=test-${{ matrix.arch }}
+          cache-to: type=gha,scope=test-${{ matrix.arch }},mode=max
+      - name: Build production image for smoke checks
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          target: production
+          build-args: BUILD_JOBS=4
+          load: true
+          tags: rtl-calibrate:check
+          cache-from: type=gha,scope=production-${{ matrix.arch }}
+      - name: Check runtime and record image size
+        shell: bash
+        run: |
+          docker run --rm rtl-calibrate:check config
+          docker run --rm --entrypoint python3 rtl-calibrate:check -c '
+          import ctypes, ctypes.util, subprocess, tarfile
+          from pathlib import Path
+          library = ctypes.util.find_library("rtlsdr")
+          assert library
+          ctypes.CDLL(library)
+          help_result = subprocess.run(["/usr/local/bin/CellSearch", "-h"], capture_output=True, text=True, timeout=10)
+          assert help_result.returncode in (0, 255), help_result.stderr
+          assert "help screen" in help_result.stdout, help_result.stdout
+          assert Path("/usr/local/bin/CellSearch").is_file()
+          assert not Path("/app/tests").exists()
+          assert not Path("/usr/local/share/rtl-calibrate/lte-source/test").exists()
+          with tarfile.open("/usr/local/share/rtl-calibrate/corresponding-source.tar.xz") as source:
+              names = set(source.getnames())
+              assert "./lte-source/COPYING" in names
+              assert "./lte-source/UPSTREAM_REVISION" in names
+              assert "./native/patch_backend.py" in names
+              assert "./Dockerfile" in names
+              assert not any("/.git/" in n or n.endswith(".it") for n in names)
+          '
+          bytes=$(docker image inspect rtl-calibrate:check --format '{{.Size}}')
+          echo "### ${{ matrix.arch }} production image" >> "$GITHUB_STEP_SUMMARY"
+          echo "Uncompressed image size: $bytes bytes" >> "$GITHUB_STEP_SUMMARY"
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish architecture image by digest
+        id: publish
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          target: production
+          build-args: BUILD_JOBS=4
+          tags: ${{ steps.image.outputs.name }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=production-${{ matrix.arch }}
+          cache-to: type=gha,scope=production-${{ matrix.arch }},mode=max
+      - name: Export digest
+        if: steps.publish.outcome == 'success'
+        env:
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          mkdir -p digests
+          touch "digests/${DIGEST#sha256:}"
+      - name: Upload digest
+        if: steps.publish.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: digests/*
+          retention-days: 1
+          if-no-files-found: error
+
+  manifest:
+    name: Publish multi-architecture tags
+    needs: build
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digests-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create and verify manifest
+        shell: bash
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tags=(--tag "$image:sha-$GITHUB_SHA")
+          if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+            tags+=(--tag "$image:latest")
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tags+=(--tag "$image:${GITHUB_REF_NAME}")
+          fi
+          sources=()
+          for digest in digests/*; do
+            sources+=("$image@sha256:${digest##*/}")
+          done
+          test "${#sources[@]}" -eq 2
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "$image:sha-$GITHUB_SHA" --raw > manifest.json
+          python3 - <<'PY'
+          import json
+          manifest = json.load(open("manifest.json"))
+          platforms = {(m["platform"]["os"], m["platform"]["architecture"]) for m in manifest["manifests"]}
+          assert {("linux", "amd64"), ("linux", "arm64")} <= platforms, platforms
+          PY
+          echo "Published $image:sha-$GITHUB_SHA for linux/amd64 and linux/arm64" >> "$GITHUB_STEP_SUMMARY"

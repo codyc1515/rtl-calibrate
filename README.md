@@ -6,7 +6,48 @@ The Python supervisor uses the existing [Evrytania LTE Cell Scanner](https://git
 
 **Validation status:** Python unit/integration tests have been run locally. Docker and an RTL-SDR were unavailable in the development environment. Native builds, ARM64 execution, real-IQ replay, USB hotplug, and live RF accuracy must pass the supplied container CI and hardware procedure before production use. No live calibration result is claimed.
 
-## Linux deployment
+## Portainer deployment with prebuilt images
+
+Use [compose.portainer.yaml](compose.portainer.yaml) in Portainer's **Web editor** on the Linux **Docker Standalone** host connected to the receivers. This file pulls `ghcr.io/codyc1515/rtl-calibrate:latest`; it has no build step, environment file, or group setup. Docker selects ARM64 on a 64-bit Raspberry Pi and AMD64 on an x86 Linux host. The image must be published successfully before this file can deploy.
+
+### First image publication
+
+1. Merge the image-publishing workflow into `main`. The **Build and publish container images** workflow runs on pushes to `main`, version tags beginning with `v`, and manual runs. Pull requests run the same native build/tests without publishing.
+2. In GitHub **Actions**, wait for both architecture jobs and **Publish multi-architecture tags** to succeed. A manual run on `main` can retry publication. Manual runs on other branches build/test only.
+3. Open your GitHub profile's **Packages → rtl-calibrate → Package settings** and make the package **Public** if it is private. GitHub initially creates container packages as private; public packages allow anonymous pulls. Alternatively, add a GHCR registry credential with `read:packages` access in Portainer.
+4. If publishing reports a permissions error, check that repository/organisation Actions policy permits the workflow's `packages: write` permission. The workflow uses `GITHUB_TOKEN`; no manually supplied publishing token is required for the normal repository-linked package.
+
+The workflow runs on native `ubuntu-24.04` AMD64 and `ubuntu-24.04-arm` ARM64 runners, caches the builds, runs Python tests and the real recorded-IQ replay, smoke-checks the production image, and publishes a combined manifest only after both architectures pass. Its job summaries record uncompressed production image sizes. PRs never log in or publish, and release tags do not move `latest`.
+
+### Deploy in Portainer
+
+1. Stop the previous calibration stack so it releases the receivers. If updating an existing stack, keep its name and the `calibration-history` volume declaration to reuse its history. Do not delete the persistent volume.
+2. Select the Docker Standalone environment with the attached SDRs. Open **Stacks → Add stack → Web editor** and name the stack `rtl-calibrate`, or replace the Compose content in your existing Web editor stack.
+3. Paste the complete contents of [compose.portainer.yaml](compose.portainer.yaml). Change the inline environment settings as needed; no `.env` or `stack.env` file is used.
+4. Click **Deploy the stack**. When updating an existing stack, enable the option to re-pull the image so Docker fetches the new `latest` manifest. This downloads the runtime image instead of compiling on the Pi.
+5. Open the container's **Logs** to see warmup, scanning and calibration reports. In **Console**, choose `/bin/sh` and run `python3 -m rtl_calibrate.cli devices` to list receivers. Each receiver must have a unique nonempty serial. Jobs run sequentially.
+6. Inspect completed UUID-named reports under `/data` using `python3 -m json.tool /data/<run-uuid>.json`. A healthy container only confirms supervisor liveness; report `status: verified` confirms a successful calibration.
+
+The Portainer file explicitly runs as root (`user: "0:0"`) on standard rootful Docker, with all capabilities dropped, a read-only root filesystem, and no privileged mode. Root can access the usual root-owned USB device nodes, so the SDR group and udev permission setup in the non-root instructions below is unnecessary for this deployment. The bus mount and character-device rule preserve USB access across reconnects. Host DVB driver ownership, other radio applications, rootless/user-remapped Docker or host security policy can still prevent access.
+
+The registry publishes `latest` for successful `main` builds, `sha-<full-commit-sha>` for each published build, and the exact `v*` tag for version-tag builds. Pin the `image:` value to a SHA tag or manifest digest when you want controlled upgrades. For example, inspect the published architectures with:
+
+```sh
+docker buildx imagetools inspect ghcr.io/codyc1515/rtl-calibrate:latest
+```
+
+If deploying under a different stack name, Docker creates a different stack-prefixed volume. To use an existing history volume, set its actual name explicitly in the Compose top-level volume definition:
+
+```yaml
+volumes:
+  calibration-history:
+    external: true
+    name: YOUR_EXISTING_HISTORY_VOLUME
+```
+
+The production image contains a stripped native binary and a compressed corresponding-source archive at `/usr/local/share/rtl-calibrate/corresponding-source.tar.xz`. Git metadata and captured-IQ `.it` files are excluded; replay IQ is copied only into the test image. The archive retains the patched scanner, Python source, licenses and rebuild scripts. To extract it on your host, copy it with `docker cp <container-name>:/usr/local/share/rtl-calibrate/corresponding-source.tar.xz .` and use `tar -xJf corresponding-source.tar.xz`. No measured size reduction is claimed until the workflow has built both images.
+
+## Linux deployment (non-root, local build)
 
 Use a Linux AMD64 machine or Raspberry Pi with a **64-bit ARM64 OS**, Docker Engine and Compose v2. Docker Desktop on macOS/Windows does not provide this Linux USB passthrough path. Connect a suitable antenna. Other SDR applications must release the receiver while calibration runs.
 
@@ -62,7 +103,7 @@ Each native subprocess has a hard deadline; CPU overload, a hung USB read, and b
 
 ## Configuration
 
-Copy `.env.example` to `.env`. All application settings are environment variables; unknown environment names are ignored. Durations are seconds and frequency values are integer Hz.
+For local builds, copy `.env.example` to `.env`; for Portainer, edit the inline `environment` values in `compose.portainer.yaml`. All application settings are environment variables; unknown environment names are ignored. Durations are seconds and frequency values are integer Hz.
 
 | Variable | Default | Meaning |
 |---|---:|---|
@@ -169,4 +210,4 @@ Before relying on corrections:
 
 The audited LTE commit is specified as an overridable `LTE_REF` build argument; `LTE_REPOSITORY` and `DEBIAN_IMAGE` are also build arguments. Pinning a known revision provides reproducibility; dependency updates should pass both architecture builds, IQ replay and hardware acceptance. Distribution dependencies come from Debian security repositories. Modern CMake uses pkg-config and native multiarch library discovery. The patch also makes signed 8-bit types explicit for ARM portability. The patcher refuses unexpected source layouts rather than silently applying incompatible changes.
 
-The project is AGPL-3.0-or-later; see `LICENSE`. Original upstream notices are preserved. The image ships the corresponding patched scanner source, fixtures, license and revision in `/usr/local/share/rtl-calibrate/lte-source`, and the Python application in `/app`. This repository supplies the build and patch scripts. Follow the included license obligations when distributing modified images or offering modified network services.
+The project is AGPL-3.0-or-later; see `LICENSE`. Original upstream notices are preserved. The production image ships the corresponding patched scanner source, license, upstream revision, Python source and rebuild scripts in `/usr/local/share/rtl-calibrate/corresponding-source.tar.xz`, with the runnable Python application in `/app`. Recorded-IQ fixtures are shipped only in the test target. This repository supplies the build and patch scripts. Follow the included license obligations when distributing modified images or offering modified network services.

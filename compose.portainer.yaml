@@ -1,0 +1,57 @@
+# Paste into Portainer's Web editor on Linux Docker Standalone.
+# Wait for the publish workflow to succeed and make the GHCR package public.
+services:
+  calibrate:
+    image: ghcr.io/codyc1515/rtl-calibrate:latest
+    user: "0:0"
+    restart: unless-stopped
+    init: true
+    command: ["daemon"]
+    environment:
+      DATA_DIR: /data
+      BANDS: "28,8,3,1"
+      SCAN_RANGES: ""
+      SERIALS: ""
+      MAX_FREQUENCY_HZ: "1766000000"
+      WARMUP_SECONDS: "300"
+      MEASUREMENT_SECONDS: "60"
+      TIMEOUT_SECONDS: "3600"
+      SCAN_TIMEOUT_SECONDS: "30"
+      INTERVAL_SECONDS: "86400"
+      POLL_SECONDS: "10"
+      TARGET_PPM: "0.5"
+      REFERENCE_FLOOR_PPM: "0.1"
+      OUTLIER_FLOOR_PPM: "0.5"
+      MAX_DRIFT_PPM_MIN: "0.1"
+      MIN_MARGIN_DB: "3"
+      MAX_ERROR_PPM: "150"
+      MIN_SAMPLES: "5"
+      MIN_CELLS: "2"
+      MIN_CARRIERS: "2"
+      LOG_LEVEL: INFO
+    volumes:
+      - /dev/bus/usb:/dev/bus/usb
+      - calibration-history:/data
+    device_cgroup_rules:
+      - "c 189:* rw"
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    stop_grace_period: 40s
+    healthcheck:
+      test: ["CMD", "python3", "-m", "rtl_calibrate.cli", "health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  calibration-history:
