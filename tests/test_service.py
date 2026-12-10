@@ -241,3 +241,33 @@ class SpectrumAcquisitionTests(unittest.TestCase):
                 self.assertIsNone(report['recommended_ppm'])
             finally:
                 storage.db.close()
+
+class HighErrorSpectrumTests(unittest.TestCase):
+    def test_strong_candidate_gets_immediate_full_range_retry_at_38_ppm(self):
+        from rtl_calibrate.spectrum import parse_power_csv
+        class HighError(FakeBackend):
+            error=38.08
+            def __init__(self):
+                self.calls=[]
+            def survey(self,serial,frequencies,timeout):
+                powers=[-80]*15+[-40]*10+[-80]*25
+                return parse_power_csv('2026-12-10, 00:00:00, 766000000, 771000000, 100000, 100, '+', '.join(map(str,powers)))
+            def scan(self,serial,f,applied_ppm=0,warmup=0,timeout=None,search_ppm=None):
+                self.calls.append((f,search_ppm))
+                if f!=768000000 or (search_ppm is not None and abs(self.error-applied_ppm)>search_ppm):
+                    return []
+                return super().scan(serial,f,applied_ppm,warmup,timeout,search_ppm)
+        with tempfile.TemporaryDirectory() as directory:
+            c=Config(data_dir=directory,scan_ranges='766000000:771000000',warmup_seconds=0,
+                     measurement_seconds=0,min_samples=2,min_cells=1,min_carriers=1,timeout_seconds=5)
+            backend=HighError()
+            storage=Storage(directory)
+            try:
+                report=Calibrator(c,backend,storage,threading.Event()).calibrate(backend.devices()[0])
+                self.assertEqual(report['status'],'verified')
+                self.assertAlmostEqual(report['recommended_ppm'],38.08)
+                # No unrelated raster scan may occur between the quick miss and
+                # the full-range acquisition of the first surveyed candidate.
+                self.assertEqual(backend.calls[1:3],[(768000000,10),(768000000,150)])
+            finally:
+                storage.db.close()

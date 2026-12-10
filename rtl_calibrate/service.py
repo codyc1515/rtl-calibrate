@@ -51,6 +51,7 @@ class Calibrator:
         scan_ppm = quick_ppm
         pending = iter(ordered)
         hinted = set()
+        survey_candidates = set()
         prior_hints = [r['frequency_hz'] for r in (previous or {}).get('measurements', [])
                        if r.get('accepted') and r['frequency_hz'] in allowed]
         warmed = False
@@ -121,6 +122,7 @@ class Calibrator:
                         raise RadioError('No time budget remains for spectrum survey')
                     bins=self.backend.survey(serial,frequencies,timeout=budget)
                     candidates,regions=rank_candidates(bins,frequencies,c.survey_margin_db,c.survey_max_candidates)
+                    survey_candidates = set(candidates)
                     ordered=list(dict.fromkeys(candidates+ordered))
                     pending=iter(f for f in ordered if f!=first_frequency)
                     survey_report=dict(status='completed', duration_seconds=time.monotonic()-survey_started,
@@ -162,7 +164,7 @@ class Calibrator:
                             batch += capture(f, search_ppm=c.max_error_ppm)
                     else:
                         batch = capture(f, search_ppm=scan_ppm)
-                        if f in hints and not any(r['accepted'] for r in batch) and scan_ppm < c.max_error_ppm:
+                        if (f in hints or f in survey_candidates) and not any(r['accepted'] for r in batch) and scan_ppm < c.max_error_ppm:
                             batch += capture(f, search_ppm=c.max_error_ppm)
                     rows.extend(batch)
                     remember(batch)
