@@ -88,3 +88,12 @@ class RecentStatisticsTests(unittest.TestCase):
         self.assertEqual(r['cells'],1)
         self.assertIn('carriers 1/2',r['blocked_by'])
         self.assertIsNone(estimate(rows,c,now=200))
+
+    def test_one_frequently_sampled_cell_cannot_outvote_other_references(self):
+        c=Config(measurement_seconds=0,min_samples=2)
+        rows=[observation(38,t,780000000,1) for t in range(100)]
+        rows += [observation(39,t,f,p) for f,p in [(950000000,2),(960000000,3)] for t in (80,90,99)]
+        r=estimate(rows,c)
+        self.assertAlmostEqual(r['ppm'],39)
+        self.assertEqual(r['cells'],2)
+        self.assertNotIn([780000000,1],r['inlier_keys'])

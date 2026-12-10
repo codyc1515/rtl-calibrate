@@ -37,13 +37,25 @@ def estimate(rows, config, now=None):
     good=[r for r in recent if latest-last_seen[(r['frequency_hz'],r['pci'])]<=age]
     if not good:
         return None
-    center = st.median(r['ppm'] for r in good)
-    mad = st.median(abs(r['ppm'] - center) for r in good)
-    cutoff = max(config.outlier_floor_ppm, 4.5 * 1.4826 * mad)
-    groups = defaultdict(list)
+    # Filter bursts within each cell first, then compare cell centers with equal
+    # weight. A frequently observed strong cell cannot outvote two references.
+    raw_groups=defaultdict(list)
     for r in good:
-        if abs(r['ppm'] - center) <= cutoff:
-            groups[(r['frequency_hz'], r['pci'])].append(r)
+        raw_groups[(r['frequency_hz'],r['pci'])].append(r)
+    local={}
+    filtered={}
+    for key,rs in raw_groups.items():
+        med=st.median(r['ppm'] for r in rs)
+        mad=st.median(abs(r['ppm']-med) for r in rs)
+        limit=max(config.outlier_floor_ppm,4.5*1.4826*mad)
+        local[key]=(med,limit)
+        filtered[key]=[r for r in rs if abs(r['ppm']-med)<=limit]
+    centers=[st.median(r['ppm'] for r in rs) for rs in filtered.values()]
+    center=st.median(centers)
+    mad=st.median(abs(value-center) for value in centers)
+    cutoff=max(config.outlier_floor_ppm,4.5*1.4826*mad)
+    groups={key:rs for key,rs in filtered.items()
+            if abs(st.median(r['ppm'] for r in rs)-center)<=cutoff}
     # Each cell has equal weight: repeated measurements of one strong cell cannot
     # swamp another transmitter. PCI+carrier is a proxy, not a site identity.
     means = [st.mean(r['ppm'] for r in rs) for rs in groups.values()]
@@ -88,4 +100,7 @@ def estimate(rows, config, now=None):
                 drift_ppm_min=drift, cells=len(groups), carriers=carriers,
                 samples=sum(map(len, groups.values())), stable=stable,
                 inlier_keys=[list(k) for k in groups], outlier_cutoff_ppm=cutoff,
-                blocked_by=blocked, observation_span_seconds=min(spans), window_seconds=window)
+                blocked_by=blocked, observation_span_seconds=min(spans), window_seconds=window,
+                within_cell_spread_ppm=within, between_cell_spread_ppm=between,
+                inlier_limits=[dict(frequency_hz=k[0],pci=k[1],lower_ppm=local[k][0]-local[k][1],
+                                    upper_ppm=local[k][0]+local[k][1]) for k in groups])

@@ -128,7 +128,7 @@ class Backend:
 
     def scan(self, serial, frequency, applied_ppm=0, warmup=0, timeout=None, search_ppm=None):
         env = dict(os.environ, RTL_SERIAL=serial, RTL_APPLIED_PPM=str(applied_ppm),
-                   RTL_WARMUP_SECONDS=str(warmup), RTL_TUNE_SETTLE_SECONDS=str(self.config.tune_settle_seconds), OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
+                   RTL_WARMUP_SECONDS=str(warmup), RTL_CAL_SERVER='0', RTL_TUNE_SETTLE_SECONDS=str(self.config.tune_settle_seconds), OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
         uncertainty = self.config.max_error_ppm if search_ppm is None else search_ppm
         cmd = [self.config.cellsearch, '-s', str(frequency), '-p', str(uncertainty)]
         try:

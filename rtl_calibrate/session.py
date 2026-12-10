@@ -66,12 +66,18 @@ class ScannerSession:
             self.stderr.truncate()
             return '\n'.join(rows)
         except (OSError,UnicodeError,SessionError) as e:
-            self.close()
+            self.close(graceful=False)
             raise SessionError(str(e)) from e
 
-    def close(self):
+    def close(self, graceful=True):
         child=getattr(self,'child',None)
         if child is not None:
+            if graceful and child.poll() is None:
+                child.stdin.close()
+                try:
+                    child.wait(timeout=.25)
+                except subprocess.TimeoutExpired:
+                    pass
             if child.poll() is None:
                 child.terminate()
                 try:

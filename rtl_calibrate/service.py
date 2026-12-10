@@ -154,7 +154,8 @@ class Calibrator:
             while time.monotonic()<deadline and not self.stop.is_set():
                 enough = (len(known)>=c.min_carriers and len(cells)>=c.min_cells
                           and (result is None or (result['cells']>=c.min_cells
-                                                  and result['carriers']>=c.min_carriers)))
+                                                  and result['carriers']>=c.min_carriers
+                                                  and 2*result['between_cell_spread_ppm']<=c.target_ppm)))
                 todo = list(known)
                 hints = hint_frequencies()
                 if not enough:
@@ -255,11 +256,12 @@ class Calibrator:
         notify(stage='complete',status=status,reason=reason,candidate=result)
         # Mark final statistical outliers in the report (raw observations remain immutable).
         if result:
+            limits={(b['frequency_hz'],b['pci']):b for b in result['inlier_limits']}
             for r in rows:
                 within_window=r['elapsed_s']>=time.monotonic()-started-c.stability_window_seconds
-                r['used_in_final_estimate']=(r['accepted'] and within_window
-                    and [r['frequency_hz'],r['pci']] in result['inlier_keys']
-                    and abs(r['ppm']-result['ppm'])<=result['outlier_cutoff_ppm'])
+                bound=limits.get((r['frequency_hz'],r['pci']))
+                r['used_in_final_estimate']=(r['accepted'] and within_window and bound is not None
+                    and bound['lower_ppm']<=r['ppm']<=bound['upper_ppm'])
                 if not within_window:
                     r['analysis_exclusion']='outside_stability_window'
                 elif r['accepted'] and abs(r['ppm']-result['ppm'])>result['outlier_cutoff_ppm']:
