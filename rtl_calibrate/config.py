@@ -27,6 +27,13 @@ class Config:
     min_margin_db: float = 3
     max_error_ppm: float = 150
     quick_scan_ppm: float = 10
+    survey_enabled: int = 1
+    survey_seconds: int = 2
+    survey_timeout_seconds: float = 30
+    survey_margin_db: float = 6
+    survey_max_candidates: int = 64
+    survey_gain: str = '20'
+    rtl_power: str = '/usr/bin/rtl_power'
     max_parallel_devices: int = 2
     min_samples: int = 5
     min_cells: int = 2
@@ -47,11 +54,15 @@ class Config:
             if isinstance(value, (int, float)):
                 if not math.isfinite(value) or value < 0:
                     raise ValueError(f'{name} must be finite and nonnegative')
-        for name in ('timeout_seconds','scan_timeout_seconds','poll_seconds','min_samples','min_cells','min_carriers','max_frequency_hz','outlier_floor_ppm','quick_scan_ppm','max_parallel_devices'):
+        for name in ('timeout_seconds','scan_timeout_seconds','poll_seconds','min_samples','min_cells','min_carriers','max_frequency_hz','outlier_floor_ppm','quick_scan_ppm','max_parallel_devices','survey_seconds','survey_timeout_seconds','survey_max_candidates'):
             if getattr(result, name) <= 0:
                 raise ValueError(f'{name} must be positive')
         if result.min_samples < 2 or result.target_ppm < result.reference_floor_ppm:
             raise ValueError('Need >=2 samples and target >= reference uncertainty floor')
+        if result.survey_enabled not in (0,1):
+            raise ValueError('survey_enabled must be 0 or 1')
+        if result.survey_gain != 'auto' and not math.isfinite(float(result.survey_gain)):
+            raise ValueError('survey_gain must be auto or finite dB')
         result.frequencies()
         return result
 
