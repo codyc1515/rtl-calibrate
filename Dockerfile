@@ -37,6 +37,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd --uid 10001 --no-create-home calibrate && mkdir /data && chown calibrate:calibrate /data
 COPY --from=backend /artifacts/bin/CellSearch /usr/local/bin/CellSearch
 COPY --from=backend /artifacts/corresponding-source.tar.xz /usr/local/share/rtl-calibrate/
+ARG APP_REVISION=source
+ENV APP_REVISION=${APP_REVISION}
 WORKDIR /app
 COPY rtl_calibrate /app/rtl_calibrate
 COPY LICENSE README.md /usr/local/share/rtl-calibrate/

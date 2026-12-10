@@ -1,10 +1,13 @@
 """Bounded per-serial workers, independent SQLite connections, shared RF hints."""
 from concurrent.futures import ThreadPoolExecutor
 import threading
+import logging
 import time
 
 from .service import Calibrator
-from .storage import Storage
+from .storage import Storage, clean
+
+log=logging.getLogger(__name__)
 
 
 class CarrierHints:
@@ -29,6 +32,9 @@ class DeviceScheduler:
         self.pool = ThreadPoolExecutor(max_workers=config.max_parallel_devices)
         self.active = {}
         self.due = {}
+        self.states = {}
+        self._state_lock = threading.Lock()
+        self._disconnected = set()
         self.worker = worker or self._calibrate
 
     def _calibrate(self, device):
@@ -36,14 +42,39 @@ class DeviceScheduler:
         storage = Storage(self.config.data_dir)
         try:
             return Calibrator(self.config, self.backend, storage, self.stop,
-                              hints=self.hints).calibrate(device)
+                              hints=self.hints, progress=self.update).calibrate(device)
         finally:
+            close=getattr(self.backend,'close_device',None)
+            if close is not None:
+                close(device['serial'])
             storage.db.close()
+
+    def update(self, state):
+        with self._state_lock:
+            current=self.states.setdefault(state['serial'],{})
+            if 'elapsed_seconds' in state:
+                current['_started_monotonic']=time.monotonic()-state['elapsed_seconds']
+            current.update(clean(state))
+            current['updated_at']=time.time()
+
+    def snapshot(self):
+        with self._state_lock:
+            snapshot={serial:dict(state) for serial,state in self.states.items()}
+        now=time.monotonic()
+        for serial,state in snapshot.items():
+            if '_started_monotonic' in state:
+                started=state.pop('_started_monotonic')
+                if serial in self.active:
+                    state['elapsed_seconds']=max(0,now-started)
+            if serial in self.due:
+                state['next_calibration_in_seconds']=max(0,self.due[serial]-now)
+        return snapshot
 
     def submit(self, devices, now=None):
         now = time.monotonic() if now is None else now
         present = {d['serial'] for d in devices}
         self.due = {k:v for k,v in self.due.items() if k in present}
+        self._disconnected.update(set(self.active)-present)
         submitted = []
         for device in devices:
             serial = device['serial']
@@ -51,6 +82,8 @@ class DeviceScheduler:
                 break
             if serial in self.active or now < self.due.get(serial, 0):
                 continue
+            self.update(dict(serial=serial,stage='starting',status='running',reason=None,candidate=None,
+                             recommended_ppm=None))
             self.active[serial] = self.pool.submit(self.worker, device)
             submitted.append(serial)
         return submitted
@@ -62,9 +95,19 @@ class DeviceScheduler:
             if not future.done():
                 continue
             del self.active[serial]
-            report = future.result()
+            try:
+                report = future.result()
+            except Exception as e:
+                log.exception('%s: calibration worker failed',serial)
+                report=dict(device=dict(serial=serial,model='unknown'),status='internal_error',
+                            reason=f'{type(e).__name__}: {e}',estimate=None,measurements=[],
+                            recommended_ppm=None,integer_ppm=None,timestamp=time.time())
             delay = self.config.interval_seconds if report['status']=='verified' else self.config.poll_seconds
-            self.due[serial] = now + delay
+            self.due[serial] = now if serial in self._disconnected else now + delay
+            self._disconnected.discard(serial)
+            self.update(dict(serial=serial,stage='idle',status=report['status'],
+                             reason=report.get('reason'),recommended_ppm=report.get('recommended_ppm'),
+                             next_calibration_in_seconds=max(0,self.due[serial]-now)))
             completed.append(report)
         return completed
 

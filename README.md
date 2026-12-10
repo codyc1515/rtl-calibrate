@@ -99,9 +99,9 @@ docker compose exec calibrate python3 -m rtl_calibrate.cli health
 docker compose run --rm calibrate config
 ```
 
-`once` processes every selected, attached receiver, prints one JSON report per receiver, and exits 0 only if all were verified; 1 means an unsuccessful calibration, 2 means configuration/device discovery failure or no selected receivers. `daemon` polls indefinitely, retries failed calibrations, and recalibrates successful receivers on schedule. Receiver jobs run concurrently, bounded by `MAX_PARALLEL_DEVICES` (default 2). Each serial has at most one active job and its own warmup, timeout, correction and SQLite connection. Additional receivers wait for a worker slot. Set the limit to 1 on an overloaded host. Removal seen during polling invalidates its schedule; a returning serial gets a new warmup. A disconnect during a scan produces a persisted `device_error` and a bounded retry.
+`once` processes every selected, attached receiver, prints one JSON report per receiver, and exits 0 only if all were verified; 1 means an unsuccessful calibration, 2 means configuration/device discovery failure or no selected receivers. `daemon` polls indefinitely, retries failed calibrations, and recalibrates successful receivers on schedule. Receiver jobs run concurrently, bounded by `MAX_PARALLEL_DEVICES` (default 2). Each serial has at most one active job and its own warmup, timeout, correction, native session and SQLite connection. Additional receivers wait for a worker slot. Set the limit to 1 on an overloaded host. Removal seen during polling invalidates its schedule; a returning serial gets a new warmup. A disconnect during a scan produces a persisted `device_error` and a bounded retry.
 
-Each native subprocess has a hard deadline; CPU overload, a hung USB read, and backend errors fail the run rather than generating a correction. Discovery and repeated measurements share `TIMEOUT_SECONDS`, beginning after the configured warmup allowance. The backend captures fixed 80 ms IQ blocks, with at least 1.5 s of AGC settling per invocation. `MEASUREMENT_SECONDS` sets the minimum elapsed observation span per accepted cell, not the size of one IQ capture. Unused warmup allowance may extend measurement time slightly because the deadline is set before warming.
+Each native subprocess has a hard deadline; CPU overload, a hung USB read, and backend errors fail the run rather than generating a correction. Discovery and repeated measurements share `TIMEOUT_SECONDS`, beginning after the configured warmup allowance. The backend captures fixed 80 ms IQ blocks, with at least 1.5 s of AGC settling when a native scanner session opens. The persistent backend (default) keeps one process and USB handle per active receiver and reuses AGC/FFT state across probes. It releases the receiver before an rtl_power survey and at the end of calibration. Each retune has a configurable 50 ms settling pause followed by a USB buffer reset; increase it if your tuner needs more settling time. Set `PERSISTENT_BACKEND=0` for legacy one-process-per-probe operation. `MEASUREMENT_SECONDS` sets the minimum elapsed observation span per accepted cell, not the size of one IQ capture. The measurement/discovery timeout starts after warmup completes. Every native request remains bounded and cancellable; crashes, disconnects or protocol failures close that receiver's session before retry.
 
 ## Configuration
 
@@ -134,6 +134,12 @@ For local builds, copy `.env.example` to `.env`; for Portainer, edit the inline 
 | `SURVEY_GAIN` | 20 | Requested survey tuner gain in dB; `auto` permits automatic gain. |
 | `RTL_POWER` | /usr/bin/rtl_power | Spectrum-survey executable included in the image. |
 | `MAX_PARALLEL_DEVICES` | 2 | Maximum concurrent receiver calibrations. Set 1 for sequential operation. |
+| `PERSISTENT_BACKEND` | 1 | Reuse native scanner/USB state between probes; 0 enables the legacy backend. |
+| `TUNE_SETTLE_SECONDS` | 0.05 | PLL/AGC settling pause after each retune, before discarding queued USB data. |
+| `STABILITY_WINDOW_SECONDS` | 180 | Rolling interval for stability statistics; must cover `MEASUREMENT_SECONDS`. |
+| `REFERENCE_MAX_AGE_SECONDS` | 45 | Maximum age of a cell's latest observation for reference diversity. |
+| `MAX_REFERENCE_MISSES` | 3 | Consecutive failed re-acquisitions before dropping a carrier and resuming discovery. |
+| `HINT_MAX_AGE_SECONDS` | 86400 | Age limit for same-receiver frequency/error acquisition guesses from partial history. |
 | `MIN_SAMPLES` | 5 | Minimum repeated observations per inlier cell, at least 2. |
 | `MIN_CELLS` | 2 | Minimum distinct frequency/PCI identities. |
 | `MIN_CARRIERS` | 2 | Minimum distinct carrier frequencies, reduces same-carrier sector dependence. |
@@ -152,9 +158,9 @@ The survey uses fixed `SURVEY_GAIN` (20 dB by default, rounded by rtl_power to a
 
 Surveys run after warmup, within the calibration time budget, and are skipped for narrow explicit ranges or when confirmed frequency hints are already available. JSON reports retain bins, occupied regions and ranked candidates under `spectrum_survey`; survey powers never enter the PPM estimator. Both receiver workers can survey their own antennas concurrently.
 
-Confirmed carrier frequencies are shared as acquisition hints between workers and remembered from the same receiver's last verified report. Each receiver must independently decode the hinted cell; PPM values are never copied between receivers. Known carriers are revisited with that receiver's own measured integer correction and a narrow residual search, with an uncorrected full-range retry if acquisition is lost. Discovery pauses once the required carrier/cell diversity is available, so stability measurements do not wait for unrelated raster points. Verification still obtains fresh matched-cell uncorrected and corrected RF observations. Progress logs distinguish the active acquisition range, per-pass raster progress, confirmed carriers and elapsed time.
+Confirmed carrier frequencies are shared as acquisition hints between workers. Recent accepted measurements from the same receiver, including interrupted or timed-out runs, also supply cached frequency/error guesses to accelerate reacquisition. Cache guesses are age-limited, restricted to the selected raster and error bounds, and never become recommendations or stability samples. Every new run obtains fresh observations and verifies the correction. Each receiver must independently decode the hinted cell; PPM values are never copied between receivers. Known carriers are revisited with that receiver's own measured integer correction and a narrow residual search, with an uncorrected full-range retry if acquisition is lost. Discovery pauses once the required carrier/cell diversity is available, so stability measurements do not wait for unrelated raster points. Verification still obtains fresh matched-cell uncorrected and corrected RF observations. Progress logs distinguish the active acquisition range, per-pass raster progress, confirmed carriers and elapsed time.
 
-Lowering `MIN_CELLS` and `MIN_CARRIERS` to 1 allows single-cell calibration but cannot establish cross-transmitter agreement. Requests below the uncertainty floor are rejected. A stable candidate must satisfy thresholds for three consecutive rounds before verification. The application withholds recommended values on timeout, weak signals, excessive drift or verification failure; diagnostic candidate estimates remain in the report.
+Lowering `MIN_CELLS` and `MIN_CARRIERS` to 1 allows single-cell calibration but cannot establish cross-transmitter agreement. Requests below the uncertainty floor are rejected. A stable candidate must satisfy thresholds for three consecutive rounds before verification. Statistics use a rolling window so early thermal drift can age out; stale cells cannot satisfy reference diversity. Repeatedly lost carriers are removed and discovery resumes. Progress logs list the unmet thresholds under `waiting=`, rather than only reporting `stable: False`. The application withholds recommended values on timeout, weak signals, excessive drift or verification failure; diagnostic candidate estimates remain in the report.
 
 ## Measurement and sign convention
 
@@ -171,9 +177,9 @@ A 780 MHz carrier with `d = -15600 Hz` implies a fast crystal and **+20 PPM** li
 
 [librtlsdr](https://github.com/osmocom/rtl-sdr/blob/master/src/librtlsdr.c) gives the tuner its nominal crystal frequency multiplied by `(1+ppm/1e6)` and corrects the sample clock. Positive correction thus describes a fast crystal. Tests independently derive LO behavior from that API convention, compare the upstream factor conversion, cover both signs and verify correction reduces modeled residuals. Live verification uses the actual integer API, never the scanner's separate `-c` correction path.
 
-The fractional recommendation is computed in floating point. Integer PPM rounds halves away from zero. Verification obtains three fresh uncorrected and three corrected observations per matched cell. Every matched cell must show reduced median absolute residual and residual within `0.5 + TARGET_PPM`; required cell/carrier diversity must survive. An integer-zero correction is reported as equivalence within tolerance, explicitly **not a demonstrated sign test**. Fractional correction is a calculated recommendation: librtlsdr's integer API cannot directly validate its fractional portion.
+The fractional recommendation is computed in floating point. Integer PPM rounds halves away from zero. Verification interleaves three fresh uncorrected/corrected observation pairs per matched cell, reducing time/thermal bias. Both sets must reconstruct an oscillator error consistent with the candidate estimate, and nonzero corrections must improve the residual by more than the reference uncertainty floor. Every matched cell must show reduced median absolute residual and residual within `0.5 + TARGET_PPM`; required cell/carrier diversity must survive. An integer-zero correction is reported as equivalence within tolerance, explicitly **not a demonstrated sign test**. Fractional correction is a calculated recommendation: librtlsdr's integer API cannot directly validate its fractional portion.
 
-Statistical rejection uses median/MAD with a configurable floor. Each carrier/PCI gets equal weight, preventing one frequently measured strong cell from dominating. The uncertainty envelope is the largest of the systematic floor, twice the largest within-cell standard deviation, and twice the between-cell standard deviation. It does not shrink with sample count and is not advertised as a certified 95% confidence interval. Weak detections use a correlation-to-detection-threshold margin; `pss_power_db` is the scanner's relative power, **not calibrated dBm, RSRP, or SINR**. The service does not invent an RF SNR value.
+Statistical rejection uses median/MAD with a configurable floor, first within each cell and then across equally weighted cell centers. Each carrier/PCI gets equal weight, preventing one frequently measured strong cell from dominating. The uncertainty envelope is the largest of the systematic floor, twice the largest within-cell standard deviation, and twice the between-cell standard deviation. It does not shrink with sample count and is not advertised as a certified 95% confidence interval. Weak detections use a correlation-to-detection-threshold margin; `pss_power_db` is the scanner's relative power, **not calibrated dBm, RSRP, or SINR**. The service does not invent an RF SNR value.
 
 Different PCIs and carriers do not prove separate sites or independent oscillator references; colocated cells may share timing. The MIB does not identify a physical site or full global cell identity. Reports explicitly label this limitation. Base station oscillator bias, propagation/Doppler, tuner error, common clock assumptions, and thermal environment limit absolute accuracy. A tight setting cannot certify an uncharacterised reference or independent tuner/ADC clocks.
 
@@ -200,6 +206,22 @@ FROM runs ORDER BY serial,timestamp;
 For a consistent live backup, use SQLite's backup API or stop the container before copying the entire volume, including WAL files. There is no automatic history retention deletion. Rotate/archive the volume according to operational needs. Docker logs are size-limited independently.
 
 Health checks test a fresh heartbeat and a live supervisor PID, not RF calibration success. A running service waiting for a receiver or finding no LTE cells remains healthy. Alert separately on report `status`, stale verified calibration timestamps or repeated device errors. Heartbeat does not certify antenna connectivity or USB progress; individual scan deadlines bound backend hangs.
+
+## Live status and saved results
+
+In the Portainer container console, use:
+
+```sh
+python3 -m rtl_calibrate.cli --version
+python3 -m rtl_calibrate.cli status
+python3 -m rtl_calibrate.cli results
+# Full latest report for each receiver:
+python3 -m rtl_calibrate.cli results --full
+```
+
+Startup logs, live status and reports identify the image's build revision so an old running container is distinguishable from a newly published image. `status` reads an atomically updated `/data/status.json` without opening a receiver. It shows per-serial stage, frequency, elapsed time, provisional candidate, unmet stability requirements, last result and next calibration delay. `results` reads the latest saved report per receiver from SQLite and includes its JSON report path. These commands can be used during calibration; they do not compete for USB access.
+
+A worker failure is isolated to that receiver and reported as `internal_error` with its reason, so another receiver can complete. An observed disconnect invalidates the old schedule and forces fresh warmup/reacquisition on reconnect. History is preserved; no EEPROM writes or transmit operation are introduced.
 
 ## Tests and acceptance
 

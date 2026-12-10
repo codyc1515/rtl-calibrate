@@ -45,7 +45,9 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           target: test
-          build-args: BUILD_JOBS=4
+          build-args: |
+            BUILD_JOBS=4
+            APP_REVISION=${{ github.sha }}
           push: false
           cache-from: type=gha,scope=test-${{ matrix.arch }}
           cache-to: type=gha,scope=test-${{ matrix.arch }},mode=max
@@ -55,7 +57,9 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           target: production
-          build-args: BUILD_JOBS=4
+          build-args: |
+            BUILD_JOBS=4
+            APP_REVISION=${{ github.sha }}
           load: true
           tags: rtl-calibrate:check
           cache-from: type=gha,scope=production-${{ matrix.arch }}
@@ -105,7 +109,9 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           target: production
-          build-args: BUILD_JOBS=4
+          build-args: |
+            BUILD_JOBS=4
+            APP_REVISION=${{ github.sha }}
           tags: ${{ steps.image.outputs.name }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}

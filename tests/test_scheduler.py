@@ -96,3 +96,18 @@ class SchedulerTests(unittest.TestCase):
                     storage.db.close()
             finally:
                 scheduler.close()
+
+    def test_failed_worker_does_not_abort_other_receiver(self):
+        def worker(device):
+            if device['serial']=='a':
+                raise RuntimeError('USB worker fault')
+            return dict(status='verified',device=device)
+        scheduler=DeviceScheduler(Config(),None,threading.Event(),worker=worker)
+        try:
+            scheduler.submit(DEVICES)
+            self.wait_for(lambda: all(f.done() for f in scheduler.active.values()))
+            reports=scheduler.collect()
+            self.assertEqual({r['status'] for r in reports},{'internal_error','verified'})
+            self.assertEqual(scheduler.snapshot()['a']['status'],'internal_error')
+        finally:
+            scheduler.close()

@@ -8,8 +8,10 @@ import os
 import re
 import subprocess
 import time
+import threading
 
 from .spectrum import contiguous_ranges, parse_power_csv
+from .session import ScannerSession, SessionError
 
 log = logging.getLogger(__name__)
 
@@ -19,6 +21,8 @@ class RadioError(RuntimeError):
 class Backend:
     def __init__(self, config):
         self.config = config
+        self._sessions = {}
+        self._session_lock = threading.Lock()
         path = ctypes.util.find_library('rtlsdr')
         if not path:
             raise RadioError('librtlsdr not found')
@@ -70,6 +74,12 @@ class Backend:
                         child.kill()
                         child.communicate()
 
+    def close_device(self, serial):
+        with self._session_lock:
+            session=self._sessions.pop(serial,None)
+        if session is not None:
+            session.close()
+
     def _survey_selector(self, serial):
         # rtl_power interprets small numeric strings as indices BEFORE serials.
         # Skip this optional survey if that would select a different receiver.
@@ -87,6 +97,7 @@ class Backend:
         return serial
 
     def survey(self, serial, frequencies, timeout):
+        self.close_device(serial)  # rtl_power needs exclusive access to this receiver.
         selector = self._survey_selector(serial)
         deadline = time.monotonic()+timeout
         bins = []
@@ -117,12 +128,23 @@ class Backend:
 
     def scan(self, serial, frequency, applied_ppm=0, warmup=0, timeout=None, search_ppm=None):
         env = dict(os.environ, RTL_SERIAL=serial, RTL_APPLIED_PPM=str(applied_ppm),
-                   RTL_WARMUP_SECONDS=str(warmup), OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
+                   RTL_WARMUP_SECONDS=str(warmup), RTL_CAL_SERVER='0', RTL_TUNE_SETTLE_SECONDS=str(self.config.tune_settle_seconds), OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
         uncertainty = self.config.max_error_ppm if search_ppm is None else search_ppm
         cmd = [self.config.cellsearch, '-s', str(frequency), '-p', str(uncertainty)]
         try:
-            result = self.run(cmd, env=env, timeout=timeout or self.config.scan_timeout_seconds)
-        except (subprocess.TimeoutExpired, OSError) as e:
+            if self.config.persistent_backend:
+                with self._session_lock:
+                    if serial not in self._sessions:
+                        self._sessions[serial]=ScannerSession(cmd+['-b'],env,getattr(self,'stop',None))
+                    session=self._sessions[serial]
+                stdout=session.request(frequency,applied_ppm,uncertainty,
+                                       timeout or self.config.scan_timeout_seconds)
+                result=subprocess.CompletedProcess(cmd,0,stdout,'')
+            else:
+                result = self.run(cmd, env=env, timeout=timeout or self.config.scan_timeout_seconds)
+        except (subprocess.TimeoutExpired, OSError, SessionError) as e:
+            if self.config.persistent_backend:
+                self.close_device(serial)
             raise RadioError(f'CellSearch failed at {frequency}: {e}') from e
         if result.returncode:
             raise RadioError(f'CellSearch exit {result.returncode}: {result.stderr[-1000:]}')
